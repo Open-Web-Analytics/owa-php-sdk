@@ -1,0 +1,191 @@
+name: OWA compatibility
+
+# The SDK against OWA Server: the newest 2.x release and master.
+#   contract     what the tracker sends and its methods, against OWA's beacon
+#                contract, tracking properties and JS tracker commands
+#   integration  a scratch OWA install: events sent, read back from its
+#                database, and every REST route called
+on:
+  pull_request:
+  push:
+    branches: [ master ]
+  schedule:
+    # Mondays: OWA changes without an SDK change to run on
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+  # sent by OWA's release workflow: client_payload.ref is the new tag
+  repository_dispatch:
+    types: [ owa-release ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owa-compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  versions:
+    name: OWA versions
+    runs-on: ubuntu-latest
+    outputs:
+      refs: ${{ steps.refs.outputs.refs }}
+    steps:
+      - id: refs
+        env:
+          DISPATCHED: ${{ github.event.client_payload.ref }}
+        run: |
+          # by version number: GitHub's latest release can be a 1.x hotfix
+          latest=$(git ls-remote --tags --refs https://github.com/Open-Web-Analytics/Open-Web-Analytics.git \
+            | awk -F/ '{print $3}' | grep -E '^2\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if [ -z "$latest" ]; then echo "No OWA 2.x release tag found"; exit 1; fi
+          refs="\"$latest\",\"master\""
+          if [ -n "$DISPATCHED" ] && [ "$DISPATCHED" != "$latest" ]; then
+            if ! printf '%s' "$DISPATCHED" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then echo "Not a release tag: $DISPATCHED"; exit 1; fi
+            refs="\"$DISPATCHED\",$refs"
+          fi
+          echo "refs=[$refs]" >> "$GITHUB_OUTPUT"
+          echo "OWA versions: [$refs]" >> "$GITHUB_STEP_SUMMARY"
+
+  contract:
+    name: Contract (OWA ${{ matrix.owa }})
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        owa: ${{ fromJSON(needs.versions.outputs.refs) }}
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@v4
+
+      - name: Checkout OWA ${{ matrix.owa }}
+        uses: actions/checkout@v4
+        with:
+          repository: Open-Web-Analytics/Open-Web-Analytics
+          ref: ${{ matrix.owa }}
+          path: owa
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            tests/fixtures/beacon_contracts.json
+            modules/Base/config/tracking_properties.json
+            modules/Base/src/tracker/Tracker.js
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          coverage: none
+          tools: composer:v2
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Contract tests
+        env:
+          OWA_SOURCE_DIR: ${{ github.workspace }}/owa
+        run: composer run-script test:contract
+
+  integration:
+    name: Integration (OWA ${{ matrix.owa }})
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        owa: ${{ fromJSON(needs.versions.outputs.refs) }}
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mariadb-admin ping -h 127.0.0.1"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      # OWA's scratch-install harness (tests/e2e/selfhost_harness.php)
+      OWA_E2E_DB_HOST: 127.0.0.1
+      OWA_E2E_DB_PORT: '3306'
+      OWA_E2E_DB_USER: root
+      OWA_E2E_DB_PASSWORD: ''
+      OWA_E2E_DB_NAME: owa_sdk_ci
+      OWA_E2E_DB_TYPE: mysql
+      OWA_E2E_HOST: 127.0.0.1
+      OWA_E2E_PORT: '8964'
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@v4
+
+      - name: Checkout OWA ${{ matrix.owa }}
+        uses: actions/checkout@v4
+        with:
+          repository: Open-Web-Analytics/Open-Web-Analytics
+          ref: ${{ matrix.owa }}
+          path: owa
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, intl, json, mysqli, pdo_mysql, gd, curl
+          coverage: none
+          tools: composer:v2
+
+      - name: Install OWA's dependencies
+        working-directory: owa
+        run: composer install --no-dev --no-interaction --no-progress --prefer-dist
+
+      - name: Install the SDK's dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Install OWA into a scratch database
+        working-directory: owa
+        run: php tests/e2e/selfhost_harness.php up
+
+      - name: Serve OWA
+        working-directory: owa
+        run: |
+          nohup php -d opcache.enable=0 -d variables_order=EGPCS -S "$OWA_E2E_HOST:$OWA_E2E_PORT" -t . tests/e2e/selfhost_router.php \
+            > "$RUNNER_TEMP/php-server.log" 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS -o /dev/null "http://$OWA_E2E_HOST:$OWA_E2E_PORT/__owa_e2e_selfhost" && exit 0
+            sleep 1
+          done
+          echo "OWA did not start"; cat "$RUNNER_TEMP/php-server.log"; exit 1
+
+      - name: Make an application password
+        working-directory: owa
+        run: |
+          token=$(php cli.php cmd=app-password-create user=owa-e2e-selfhost-admin@example.test name=sdk-ci 2>&1 \
+            | grep -oE '\b[A-Za-z0-9]{44}\b' | tail -1)
+          if [ -z "$token" ]; then echo "No application password was made"; exit 1; fi
+          echo "::add-mask::$token"
+          echo "OWA_LIVE_APP_PASSWORD=$token" >> "$GITHUB_ENV"
+
+      - name: Integration tests
+        env:
+          OWA_LIVE_URL: http://127.0.0.1:8964/
+          OWA_LIVE_SITE_ID: e2e-tracker-harness
+          OWA_LIVE_DB_HOST: 127.0.0.1
+          OWA_LIVE_DB_PORT: '3306'
+          OWA_LIVE_DB_USER: root
+          OWA_LIVE_DB_PASSWORD: ''
+          OWA_LIVE_DB_NAME: owa_sdk_ci
+        run: composer run-script test:integration
+
+      - name: OWA's logs
+        if: failure()
+        run: |
+          echo "--- php -S"; tail -n 100 "$RUNNER_TEMP/php-server.log" || true
+          echo "--- owa-data/logs"; tail -n 100 owa/owa-data/logs/*.txt 2>/dev/null || true
+
+      - name: Tear down the scratch install
+        if: always()
+        working-directory: owa
+        run: php tests/e2e/selfhost_harness.php down

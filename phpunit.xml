@@ -12,7 +12,8 @@
          displayDetailsOnTestsThatTriggerNotices="true"
          displayDetailsOnTestsThatTriggerDeprecations="true"
          displayDetailsOnTestsThatTriggerErrors="true"
-         backupGlobals="true">
+         backupGlobals="true"
+         defaultTestSuite="unit">
     <php>
         <!-- failure logging goes to error_log; tests that check it point it at a file -->
         <ini name="error_log" value="/dev/null"/>
@@ -20,6 +21,16 @@
     <testsuites>
         <testsuite name="unit">
             <directory>tests</directory>
+            <exclude>tests/Contract</exclude>
+            <exclude>tests/Integration</exclude>
+        </testsuite>
+        <!-- against an OWA Server checkout: OWA_SOURCE_DIR -->
+        <testsuite name="contract">
+            <directory>tests/Contract</directory>
+        </testsuite>
+        <!-- against a running OWA Server: OWA_LIVE_* -->
+        <testsuite name="integration">
+            <directory>tests/Integration</directory>
         </testsuite>
     </testsuites>
     <source>

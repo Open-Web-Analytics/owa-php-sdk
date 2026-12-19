@@ -538,6 +538,16 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 2, $this->cookieValue( 'owa_s_' . self::SITE )['seq'] );
     }
 
+    public function testPageViewOfAnotherUrl(): void {
+
+        $this->tracker()->trackPageView( 'https://www.example.com/virtual/step-2' );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'page_view', $p['event_type'] );
+        $this->assertSame( 'https://www.example.com/virtual/step-2', $p['page_location'] );
+    }
+
     public function testEventPropertyBeatsPageAndState(): void {
 
         $tracker = $this->tracker();

@@ -38,6 +38,8 @@
     "scripts": {
         "lint": "find src tests -name '*.php' -print0 | xargs -0 -n1 php -l",
         "phpstan": "phpstan analyse --memory-limit=512M",
-        "test": "phpunit"
+        "test": "phpunit",
+        "test:contract": "phpunit --testsuite contract",
+        "test:integration": "phpunit --testsuite integration"
     }
 }

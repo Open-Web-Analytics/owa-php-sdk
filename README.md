@@ -257,6 +257,13 @@ composer test
 composer phpstan
 ```
 
+Two more suites check the SDK against OWA Server. CI runs both against OWA's newest 2.x release and master, on every pull request, weekly, and when OWA is released:
+
+| Suite | Needs |
+|---|---|
+| `composer test:contract` | `OWA_SOURCE_DIR`: an OWA Server checkout. Checks the tracker's methods against the JS tracker's commands, and what it sends against OWA's beacon contract and tracking properties |
+| `composer test:integration` | a running scratch install: `OWA_LIVE_URL`, `OWA_LIVE_SITE_ID`, `OWA_LIVE_APP_PASSWORD` and `OWA_LIVE_DB_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_NAME`. Sends events, reads them back from the database, and calls every REST route. It adds and deletes a user |
+
 ## Related OWA Products
 
 - [Open Web Analytics Core](https://github.com/Open-Web-Analytics/open-web-analytics)
