@@ -227,21 +227,20 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
 - OWA 2.0 is required. OWA 1.14 sites stay on SDK 1.2.
 - **REST:** `createSites()` and `SitesClient` are removed: use `createProfiles()`. A site is an Observation Profile, and its `site_id` is the `profileId`. `addProfile()` takes `propertyName` where `addSite()` took `name`, and has no `site_family`. API keys and request signatures are no longer sent (OWA 2.0 refuses them): use an application password. `generateRequestSignature()`, `setDefaultParams()` and `ns()` are removed, and `makeRequest()` takes a method, the route segments, a query and a body.
 - **Events** are sent in the JavaScript tracker's current format: `page_view` and `purchase` instead of `base.page_request` and `ecommerce.transaction`, without the `owa_` prefix, and each with its position in the session (`event_seq`).
-- **Removed tracker methods**, with what replaces them:
+- **SDK 1.x tracker methods still work**, and are deprecated in favour of the JavaScript tracker's current commands:
 
-  | 1.x | 2.0 |
-  |---|---|
-  | `trackAction( $name, $group, $label, $value )` | `trackCustomEvent( $name, [ 'eps_group' => $group, 'eps_label' => $label, 'epn_value' => $value ] )` |
-  | `trackSyndicationFeed( $format, $id )` | `trackCustomEvent( 'feed_request', [ 'eps_feed_format' => $format, 'eps_feed_subscription_id' => $id ] )` |
-  | `setCustomVar( $slot, $name, $value, $scope )` | `setEventProperty( $name, $value )`, or `setUserProperty( $name, $value )` for the `visitor` scope |
-  | `getCustomVar()`, `deleteCustomVar()` | none |
-  | `setPageType( $type )` | `setContentGroup( $type )` |
-  | `setUserName( $name )`, `setUserEmail( $email )` | `setUserProperty( 'user_name', $name )`, `setUserProperty( 'user_email', $email )` |
-  | `addTransaction()`'s `$page_url` and `$session_id` | `trackPurchase()` with `visitor_id` and `session_id`; see [Purchases sent later](#purchases-sent-later) |
+  | 1.x | Sends | New code |
+  |---|---|---|
+  | `trackAction( $name, $group, $label, $value )` | `track.action`, which OWA records as a custom event named from `$name`, with `group`, `label` and `value` | `trackCustomEvent()` |
+  | `trackSyndicationFeed( $format, $id )` | the custom event `feed_request`, with `feed_format` and `feed_subscription_id` | `trackCustomEvent()` |
+  | `setCustomVar( $slot, $name, $value, $scope )` | an event property, or a user property for the `visitor` scope, named `$name` lower-cased. The slot only lets `getCustomVar()` and `deleteCustomVar()` find it, in the same request | `setEventProperty()`, `setUserProperty()` |
+  | `setPageType( $type )` | the content group | `setContentGroup()` |
+  | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
+  | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
-- `addTransaction()` takes the JavaScript tracker's arguments: the billing city, state and country, in that order, are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
-- A delayed purchase needs the visitor id as well as the session id. SDK 1.x sent it as `original_session_id`, which OWA 2.0 drops.
-- Campaign attribution is made by OWA from the page URL. The SDK no longer writes the `owa_c` cookie, and `trafficAttributionMode`, `campaignAttributionWindow`, `campaign_params`, `max_prior_campaigns`, the `setCampaign*Key()` methods, `getCampaignProperties()`, `getCampaignState()`, `setCampaignCookie()` and `addOrganicSearchEngine()` are removed. A Property's campaign parameters are set in OWA.
+- `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
+- **A delayed transaction needs the visitor id** as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`, or use `trackPurchase()` with both; see [Purchases sent later](#purchases-sent-later). SDK 1.x sent only `original_session_id`, which OWA 2.0 drops.
+- Campaign attribution is made by OWA from the page URL. The SDK no longer writes the `owa_c` cookie; `trafficAttributionMode`, `campaignAttributionWindow`, `campaign_params` and `max_prior_campaigns` are ignored, and `getCampaignProperties()`, `getCampaignState()` and `setCampaignCookie()` are removed.
 - A new visitor always starts a new session, as in the JavaScript tracker.
 - `Sec-GPC: 1` is honoured like `DNT: 1`, and both erase the tracker's cookies.
 - Visitor and session ids are random numbers from 2^62 to 2^63, as the JavaScript tracker mints them.

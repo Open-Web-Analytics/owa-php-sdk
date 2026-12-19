@@ -656,6 +656,133 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( [], $this->transport->requests );
     }
 
+    public function testSdk1TrackActionIsSentAsTrackAction(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertTrue( $tracker->trackAction( 'Recipe Print', 'Cooking', 'Soup', 10 ) );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'track.action', $p['event_type'] );
+        $this->assertSame( 'Recipe Print', $p['action_name'] );
+        $this->assertSame( 'Cooking', $p['action_group'] );
+        $this->assertSame( 'Soup', $p['action_label'] );
+        $this->assertSame( '10', $p['numeric_value'] );
+
+        $tracker->trackAction( 'signup' );
+        $p = $this->transport->lastParams();
+
+        foreach ( [ 'action_group', 'action_label', 'numeric_value' ] as $gone ) {
+
+            $this->assertArrayNotHasKey( $gone, $p, $gone );
+        }
+    }
+
+    public function testSdk1PageAndUserSetters(): void {
+
+        $tracker = $this->tracker();
+        $tracker->setPageType( 'article' );
+        $tracker->setUserName( ' Member 17 ' );
+        $tracker->setUserEmail( 'm17@example.com' );
+        $tracker->trackSyndicationFeed( 'atom', 'sub-1' );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'feed_request', $p['event_type'] );
+        $this->assertSame( 'atom', $p['eps_feed_format'] );
+        $this->assertSame( 'sub-1', $p['eps_feed_subscription_id'] );
+        $this->assertSame( 'article', $p['content_group'] );
+        $this->assertSame( 'Member 17', $p['vps_user_name'] );
+        $this->assertSame( 'm17@example.com', $p['vps_user_email'] );
+        $this->assertArrayNotHasKey( 'user_name', $this->cookieValue( 'owa_v' ) );
+    }
+
+    public function testSdk1CustomVariables(): void {
+
+        $tracker = $this->tracker();
+        $tracker->setCustomVar( 1, 'Section', 'shop' );
+        $tracker->setCustomVar( 2, 'plan', 'pro', 'session' );
+        $tracker->setCustomVar( 3, 'Member Type', 'gold', 'visitor' );
+        $tracker->setCustomVar( 4, '2nd-try', 'x' );
+        $tracker->setCustomVar( 5, 'gone', 'x' );
+        $tracker->deleteCustomVar( 5 );
+
+        $this->assertSame( 'Member Type=gold', $tracker->getCustomVar( 3 ) );
+        $this->assertSame( '', $tracker->getCustomVar( 5 ) );
+
+        $tracker->trackPageView();
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'shop', $p['eps_section'], 'lower-cased, as OWA stores a 1.x name' );
+        $this->assertSame( 'pro', $p['eps_plan'] );
+        $this->assertSame( 'gold', $p['vps_member_type'] );
+        $this->assertSame( 'x', $p['eps_cv_2nd_try'] );
+        $this->assertArrayNotHasKey( 'eps_gone', $p );
+        $this->assertSame( [], preg_grep( '/^cv\d/', array_keys( $p ) ) );
+
+        // a slot set again replaces what it set before
+        $tracker->setCustomVar( 1, 'area', 'blog' );
+        $tracker->trackCustomEvent( 'next' );
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'blog', $p['eps_area'] );
+        $this->assertArrayNotHasKey( 'eps_section', $p );
+    }
+
+    public function testSdk1DelayedTransaction(): void {
+
+        $_SERVER['HTTP_SEC_FETCH_MODE'] = 'navigate';
+
+        $tracker = $this->tracker();
+        $tracker->addTransaction( 'order-9', 'web', 10.5, 1, 2, 'stripe', 'Berlin', 'BE', 'DE', 'https://www.example.com/thanks', '5000000000987654321', '5000000000123456789' );
+        $tracker->addTransactionLineItem( 'order-9', 'SKU-1', 'Mug', 'kitchen', 10, 2 );
+
+        $this->assertTrue( $tracker->trackTransaction() );
+
+        $req = $this->transport->last();
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'purchase', $p['event_type'] );
+        $this->assertSame( '5000000000987654321', $p['session_id'] );
+        $this->assertSame( '5000000000123456789', $p['visitor_id'] );
+        $this->assertSame( 'https://www.example.com/thanks', $p['page_location'] );
+        $this->assertSame( 'SKU-1', $p['ct_line_items'][0]['item_id'] );
+        $this->assertArrayNotHasKey( 'event_seq', $p );
+        $this->assertSame( TrackerClient::USER_AGENT, $req['headers']['User-Agent'] );
+        $this->assertArrayNotHasKey( 'X-Forwarded-For', $req['headers'] );
+        $this->assertArrayNotHasKey( 'Sec-Fetch-Mode', $req['headers'] );
+        $this->assertSame( [], $this->written, 'stateless tracking sets no cookies' );
+    }
+
+    public function testSdk1DelayedTransactionWithoutVisitorIdIsNotSent(): void {
+
+        $tracker = $this->tracker();
+        $tracker->addTransaction( 'order-9', 'web', 10.5, 0, 0, '', '', '', '', '', '5000000000987654321' );
+
+        $this->assertFalse( $tracker->trackTransaction() );
+        $this->assertSame( [ 'Not sent: the event has no visitor_id.' ], $tracker->getLastErrors() );
+        $this->assertSame( [], $this->transport->requests );
+    }
+
+    public function testSdk1CampaignSettersDoNothing(): void {
+
+        $_SERVER['REQUEST_URI'] = '/?promo=fall';
+
+        $tracker = $this->tracker( [], [ 'trafficAttributionMode' => 'original', 'campaignAttributionWindow' => 30 ] );
+        $tracker->setCampaignNameKey( 'promo' );
+        $tracker->setCampaignMediumKey( 'm' );
+        $tracker->setCampaignSourceKey( 's' );
+        $tracker->setCampaignSearchTermsKey( 't' );
+        $tracker->setCampaignAdKey( 'a' );
+        $tracker->setCampaignAdTypeKey( 'at' );
+        $tracker->addOrganicSearchEngine( 'search.example', 'q' );
+
+        $this->assertTrue( $tracker->trackPageView() );
+        $this->assertSame( 'https://www.example.com/?promo=fall', $this->transport->lastParams()['page_location'] );
+        $this->assertNull( $this->cookieValue( 'owa_c' ) );
+    }
+
     public function testUserIdIsKeptOnTheVisitorUntilCleared(): void {
 
         $tracker = $this->tracker();

@@ -95,6 +95,13 @@ class TrackerClient extends OwaClient {
 
     private ?string $ip_address = null;
 
+    /**
+     * Custom variables set in this request, by slot: the property each became.
+     *
+     * @var array<int, array{name: string, value: string, key: string}>
+     */
+    private array $custom_vars = [];
+
     private ?string $user_agent = null;
 
     /**
@@ -851,6 +858,10 @@ class TrackerClient extends OwaClient {
      * Opens a purchase, sent by trackTransaction(), as the JS tracker's
      * addTransaction(). $total includes tax and shipping. $city, $state and
      * $country are accepted and not sent: OWA keeps no billing address.
+     *
+     * $page_url, $session_id and $visitor_id are SDK 1.x's arguments for a
+     * purchase sent after the visit. OWA refuses it without both ids; new code
+     * uses trackPurchase() with visitor_id and session_id.
      */
     public function addTransaction(
             string|int $order_id,
@@ -861,7 +872,10 @@ class TrackerClient extends OwaClient {
             string $gateway = '',
             string $city = '',
             string $state = '',
-            string $country = ''
+            string $country = '',
+            string $page_url = '',
+            string|int $session_id = '',
+            string|int $visitor_id = ''
         ): void {
 
         $this->commerce_event = $this->makeEvent();
@@ -873,6 +887,17 @@ class TrackerClient extends OwaClient {
         $this->commerce_event->set( 'ct_shipping', self::amount( $shipping ) );
         $this->commerce_event->set( 'ct_gateway', $gateway );
         $this->commerce_event->set( 'ct_line_items', [] );
+
+        if ( $page_url !== '' ) {
+
+            $this->commerce_event->set( 'page_location', $page_url );
+        }
+
+        if ( $session_id !== '' || $visitor_id !== '' ) {
+
+            $this->commerce_event->set( 'session_id', (string) $session_id );
+            $this->commerce_event->set( 'visitor_id', (string) $visitor_id );
+        }
     }
 
     /**
@@ -925,6 +950,12 @@ class TrackerClient extends OwaClient {
 
         $event = $this->commerce_event;
         $this->commerce_event = null;
+
+        // a purchase sent after the visit (addTransaction()'s 1.x arguments)
+        if ( $event->isSet( 'session_id' ) ) {
+
+            return $this->trackStatelessEvent( $event );
+        }
 
         return $this->trackEvent( $event );
     }
@@ -1336,5 +1367,170 @@ class TrackerClient extends OwaClient {
     public function getSiteId(): string {
 
         return $this->site_id;
+    }
+
+    /*
+     * ---- SDK 1.x methods ---------------------------------------------------
+     *
+     * Kept so code written for SDK 1.x runs unchanged; each sends what its
+     * replacement sends.
+     */
+
+    /**
+     * @deprecated Use trackCustomEvent().
+     *
+     * Sent as 1.x and the JS tracker send it: a track.action event, which OWA
+     * records as a custom event named from $action_name, with the properties
+     * group, label and value (and action_name, when the name had to be
+     * changed to be an event name).
+     */
+    public function trackAction( string $action_name, string $action_group = '', string $action_label = '', int|float|string|null $numeric_value = null ): bool {
+
+        $properties = array_filter( [
+            'action_name'   => $action_name,
+            'action_group'  => $action_group,
+            'action_label'  => $action_label,
+            'numeric_value' => $numeric_value,
+        ], fn( $v ) => $v !== null && $v !== '' );
+
+        return $this->raiseEvent( 'track.action', $properties );
+    }
+
+    /**
+     * @deprecated Use trackCustomEvent( 'feed_request', [ 'eps_feed_format' => ..., 'eps_feed_subscription_id' => ... ] ).
+     */
+    public function trackSyndicationFeed( string $feed_format = 'rss', string $feed_subscription_id = '' ): bool {
+
+        return $this->trackCustomEvent( 'feed_request', array_filter( [
+            'eps_feed_format'           => $feed_format,
+            'eps_feed_subscription_id'  => $feed_subscription_id,
+        ], fn( $v ) => $v !== '' ) );
+    }
+
+    /**
+     * @deprecated Use setContentGroup().
+     */
+    public function setPageType( string $value ): void {
+
+        $this->setContentGroup( $value );
+    }
+
+    /**
+     * @deprecated Use setUserProperty( 'user_name', $value ).
+     *
+     * Sent with this page's events as the user property user_name, as the JS
+     * tracker's setUserName(). Not stored in a cookie.
+     */
+    public function setUserName( string $value ): void {
+
+        $this->page_state['vps_user_name'] = trim( $value );
+    }
+
+    /**
+     * @deprecated Use setUserProperty( 'user_email', $value ).
+     */
+    public function setUserEmail( string $value ): void {
+
+        $this->setUserProperty( 'user_email', $value );
+    }
+
+    /**
+     * @deprecated Use setEventProperty() or setUserProperty().
+     *
+     * A `visitor` scope sets a user property; any other scope an event
+     * property, sent with this request's events. The name is lower-cased, as
+     * OWA stores a 1.x custom variable's name, and any run of characters other
+     * than letters, digits and underscores becomes an underscore.
+     */
+    public function setCustomVar( int $slot, string $name, string $value, string $scope = 'page' ): void {
+
+        $this->deleteCustomVar( $slot );
+
+        $property = strtolower( trim( $name ) );
+        $property = trim( (string) preg_replace( '/[^a-z0-9_]+/', '_', $property ), '_' );
+
+        if ( $property !== '' && ! ctype_alpha( $property[0] ) ) {
+
+            $property = 'cv_' . $property;
+        }
+
+        $property = substr( $property, 0, 40 );
+        $user = $scope === 'visitor';
+
+        if ( ! ( $user ? $this->setUserProperty( $property, $value ) : $this->setEventProperty( $property, $value ) ) ) {
+
+            return;
+        }
+
+        $this->custom_vars[ $slot ] = [ 'name' => $name, 'value' => $value, 'key' => ( $user ? 'vps_' : 'eps_' ) . $property ];
+    }
+
+    /**
+     * @deprecated Custom variables are no longer kept in cookies.
+     *
+     * The slot's `name=value` when setCustomVar() set it in this request, else ''.
+     */
+    public function getCustomVar( int $slot ): string {
+
+        $cv = $this->custom_vars[ $slot ] ?? null;
+
+        return $cv ? $cv['name'] . '=' . $cv['value'] : '';
+    }
+
+    /**
+     * @deprecated Custom variables are no longer kept in cookies.
+     *
+     * Clears what setCustomVar() set in this slot in this request.
+     */
+    public function deleteCustomVar( int $slot ): void {
+
+        if ( isset( $this->custom_vars[ $slot ] ) ) {
+
+            $this->deleteGlobalEventProperty( $this->custom_vars[ $slot ]['key'] );
+            unset( $this->custom_vars[ $slot ] );
+        }
+    }
+
+    /**
+     * @deprecated Does nothing: OWA reads campaign parameters from the page
+     * URL, by the names set on the Property in OWA.
+     */
+    public function setCampaignNameKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing; see setCampaignNameKey().
+     */
+    public function setCampaignMediumKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing; see setCampaignNameKey().
+     */
+    public function setCampaignSourceKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing; see setCampaignNameKey().
+     */
+    public function setCampaignSearchTermsKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing; see setCampaignNameKey().
+     */
+    public function setCampaignAdKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing; see setCampaignNameKey().
+     */
+    public function setCampaignAdTypeKey( string $key ): void {
+    }
+
+    /**
+     * @deprecated Does nothing: OWA recognises search engines itself.
+     */
+    public function addOrganicSearchEngine( string $domain, string $query_param, bool $prepend = false ): void {
     }
 }
