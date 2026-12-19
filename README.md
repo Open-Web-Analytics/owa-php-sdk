@@ -233,10 +233,11 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
   |---|---|---|
   | `trackAction( $name, $group, $label, $value )` | `track.action`, which OWA records as a custom event named from `$name`, with `group`, `label` and `value` | `trackCustomEvent()` |
   | `trackSyndicationFeed( $format, $id )` | the custom event `feed_request`, with `feed_format` and `feed_subscription_id` | `trackCustomEvent()` |
-  | `setCustomVar( $slot, $name, $value, $scope )` | an event property, or a user property for the `visitor` scope, named `$name` lower-cased. The slot only lets `getCustomVar()` and `deleteCustomVar()` find it, in the same request | `setEventProperty()`, `setUserProperty()` |
+  | `setCustomVar( $slot, $name, $value, $scope )` | an event property, or a user property for the `visitor` scope, named `$name` lower-cased; the slot is ignored | `setEventProperty()`, `setUserProperty()` |
   | `setPageType( $type )` | the content group | `setContentGroup()` |
   | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
-  | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
+  | `getCustomVar()`, `deleteCustomVar()` | nothing; `getCustomVar()` returns `''` | |
+| `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
 - `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
 - **A delayed transaction needs the visitor id** as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`, or use `trackPurchase()` with both; see [Purchases sent later](#purchases-sent-later). SDK 1.x sent only `original_session_id`, which OWA 2.0 drops.

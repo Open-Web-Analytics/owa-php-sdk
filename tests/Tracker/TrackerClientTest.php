@@ -705,29 +705,18 @@ class TrackerClientTest extends TestCase {
         $tracker->setCustomVar( 2, 'plan', 'pro', 'session' );
         $tracker->setCustomVar( 3, 'Member Type', 'gold', 'visitor' );
         $tracker->setCustomVar( 4, '2nd-try', 'x' );
-        $tracker->setCustomVar( 5, 'gone', 'x' );
-        $tracker->deleteCustomVar( 5 );
+        $tracker->deleteCustomVar( 1 );
 
-        $this->assertSame( 'Member Type=gold', $tracker->getCustomVar( 3 ) );
-        $this->assertSame( '', $tracker->getCustomVar( 5 ) );
+        $this->assertSame( '', $tracker->getCustomVar( 3 ), 'no-op' );
 
         $tracker->trackPageView();
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'shop', $p['eps_section'], 'lower-cased, as OWA stores a 1.x name' );
+        $this->assertSame( 'shop', $p['eps_section'], 'lower-cased, as OWA stores a 1.x name; deleteCustomVar() does nothing' );
         $this->assertSame( 'pro', $p['eps_plan'] );
         $this->assertSame( 'gold', $p['vps_member_type'] );
         $this->assertSame( 'x', $p['eps_cv_2nd_try'] );
-        $this->assertArrayNotHasKey( 'eps_gone', $p );
-        $this->assertSame( [], preg_grep( '/^cv\d/', array_keys( $p ) ) );
-
-        // a slot set again replaces what it set before
-        $tracker->setCustomVar( 1, 'area', 'blog' );
-        $tracker->trackCustomEvent( 'next' );
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'blog', $p['eps_area'] );
-        $this->assertArrayNotHasKey( 'eps_section', $p );
+        $this->assertSame( [], preg_grep( '/^cv\\d/', array_keys( $p ) ) );
     }
 
     public function testSdk1DelayedTransaction(): void {

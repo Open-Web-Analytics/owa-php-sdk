@@ -95,13 +95,6 @@ class TrackerClient extends OwaClient {
 
     private ?string $ip_address = null;
 
-    /**
-     * Custom variables set in this request, by slot: the property each became.
-     *
-     * @var array<int, array{name: string, value: string, key: string}>
-     */
-    private array $custom_vars = [];
-
     private ?string $user_agent = null;
 
     /**
@@ -1438,13 +1431,12 @@ class TrackerClient extends OwaClient {
      * @deprecated Use setEventProperty() or setUserProperty().
      *
      * A `visitor` scope sets a user property; any other scope an event
-     * property, sent with this request's events. The name is lower-cased, as
-     * OWA stores a 1.x custom variable's name, and any run of characters other
-     * than letters, digits and underscores becomes an underscore.
+     * property, sent with this request's events. The slot is ignored. The name
+     * is lower-cased, as OWA stores a 1.x custom variable's name, and any run
+     * of characters other than letters, digits and underscores becomes an
+     * underscore.
      */
     public function setCustomVar( int $slot, string $name, string $value, string $scope = 'page' ): void {
-
-        $this->deleteCustomVar( $slot );
 
         $property = strtolower( trim( $name ) );
         $property = trim( (string) preg_replace( '/[^a-z0-9_]+/', '_', $property ), '_' );
@@ -1455,40 +1447,30 @@ class TrackerClient extends OwaClient {
         }
 
         $property = substr( $property, 0, 40 );
-        $user = $scope === 'visitor';
 
-        if ( ! ( $user ? $this->setUserProperty( $property, $value ) : $this->setEventProperty( $property, $value ) ) ) {
+        if ( $scope === 'visitor' ) {
 
-            return;
+            $this->setUserProperty( $property, $value );
+
+        } else {
+
+            $this->setEventProperty( $property, $value );
         }
-
-        $this->custom_vars[ $slot ] = [ 'name' => $name, 'value' => $value, 'key' => ( $user ? 'vps_' : 'eps_' ) . $property ];
     }
 
     /**
-     * @deprecated Custom variables are no longer kept in cookies.
-     *
-     * The slot's `name=value` when setCustomVar() set it in this request, else ''.
+     * @deprecated Does nothing, and returns '': custom variables are no
+     * longer kept.
      */
     public function getCustomVar( int $slot ): string {
 
-        $cv = $this->custom_vars[ $slot ] ?? null;
-
-        return $cv ? $cv['name'] . '=' . $cv['value'] : '';
+        return '';
     }
 
     /**
-     * @deprecated Custom variables are no longer kept in cookies.
-     *
-     * Clears what setCustomVar() set in this slot in this request.
+     * @deprecated Does nothing: custom variables are no longer kept.
      */
     public function deleteCustomVar( int $slot ): void {
-
-        if ( isset( $this->custom_vars[ $slot ] ) ) {
-
-            $this->deleteGlobalEventProperty( $this->custom_vars[ $slot ]['key'] );
-            unset( $this->custom_vars[ $slot ] );
-        }
     }
 
     /**
