@@ -224,6 +224,8 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
 
 ## Upgrading from 1.x
 
+Tracking code written for SDK 1.x keeps working: every 1.x tracker method is still there, and none throws. Code that uses the REST API or creates sites has to be rewritten.
+
 - OWA 2.0 is required. OWA 1.14 sites stay on SDK 1.2.
 - **REST:** `createSites()` and `SitesClient` are removed: use `createProfiles()`. A site is an Observation Profile, and its `site_id` is the `profileId`. `addProfile()` takes `propertyName` where `addSite()` took `name`, and has no `site_family`. API keys and request signatures are no longer sent (OWA 2.0 refuses them): use an application password. `generateRequestSignature()`, `setDefaultParams()` and `ns()` are removed, and `makeRequest()` takes a method, the route segments, a query and a body.
 - **Events** are sent in the JavaScript tracker's current format: `page_view` and `purchase` instead of `base.page_request` and `ecommerce.transaction`, without the `owa_` prefix, and each with its position in the session (`event_seq`).
