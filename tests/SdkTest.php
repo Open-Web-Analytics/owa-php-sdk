@@ -2,7 +2,9 @@
 
 namespace OwaSdk\Tests;
 
-use OwaSdk\Sites\SitesClient;
+use OwaSdk\Profiles\ProfilesClient;
+use OwaSdk\Reports\ReportsClient;
+use OwaSdk\Users\UsersClient;
 use OwaSdk\Tracker\TrackerClient;
 use OwaSdk\sdk;
 use PHPUnit\Framework\TestCase;
@@ -20,10 +22,12 @@ class SdkTest extends TestCase {
         $sdk = new sdk( [ 'instance_url' => 'https://owa.example.com/owa', 'cookie_domain' => 'example.com' ] );
 
         $tracker = $sdk->createTracker( [ 'session_length' => 600 ] );
-        $sites = $sdk->createSites();
+        $profiles = $sdk->createProfiles();
 
         $this->assertInstanceOf( TrackerClient::class, $tracker );
-        $this->assertInstanceOf( SitesClient::class, $sites );
+        $this->assertInstanceOf( ProfilesClient::class, $profiles );
+        $this->assertInstanceOf( UsersClient::class, $sdk->createUsers() );
+        $this->assertInstanceOf( ReportsClient::class, $sdk->createReports() );
         $this->assertSame( 'https://owa.example.com/owa/', $tracker->getSetting( 'instance_url' ) );
         $this->assertSame( 600, $tracker->getSetting( 'session_length' ) );
         $this->assertSame( '.example.com', $tracker->getSetting( 'cookie_domain' ) );
@@ -40,7 +44,7 @@ class SdkTest extends TestCase {
 
         $this->expectException( \InvalidArgumentException::class );
 
-        ( new sdk() )->createReports();
+        ( new sdk() )->createSites();
     }
 
     public function testDebugWritesToConfiguredLogWithFormatting(): void {

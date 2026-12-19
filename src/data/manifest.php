@@ -3,6 +3,8 @@
 return [
 
     'tracker'   => ['namespace' => 'Tracker'],
-    'sites'     => ['namespace' => 'Sites']
+    'profiles'  => ['namespace' => 'Profiles'],
+    'users'     => ['namespace' => 'Users'],
+    'reports'   => ['namespace' => 'Reports'],
 
 ];

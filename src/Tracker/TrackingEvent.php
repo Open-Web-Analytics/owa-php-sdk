@@ -45,9 +45,8 @@ class TrackingEvent {
     public function __construct() {
 
         $this->guid = self::generateRandomGuid();
+        // when the event happened, for session timing; OWA dates an event by its arrival, so it is not sent
         $this->timestamp = time();
-        $this->set( 'guid', $this->guid );
-        $this->set( 'timestamp', $this->timestamp );
     }
 
     public function getTimestamp(): int {
@@ -117,19 +116,12 @@ class TrackingEvent {
     /**
      * @deprecated ids take no salt; use generateRandomGuid().
      */
-    public function getSiteSpecificGuid( mixed $site_id = '' ): string {
-
-        return self::generateRandomGuid();
-    }
-
     /**
-     * A numeric id: 10 digits of unix seconds followed by 9 random digits.
-     *
-     * The same construction as Util.generateRandomGuid() in the JS tracker.
-     * It must fit a signed BIGINT, so it takes no salt.
+     * A random id as the JS tracker mints it: a decimal integer in
+     * [2^62, 2^63), the range OWA accepts for visitor and session ids.
      */
     public static function generateRandomGuid(): string {
 
-        return time() . str_pad( (string) random_int( 0, 999999 ), 6, '0', STR_PAD_LEFT ) . str_pad( (string) random_int( 0, 999 ), 3, '0', STR_PAD_LEFT );
+        return (string) random_int( 1 << 62, PHP_INT_MAX );
     }
 }

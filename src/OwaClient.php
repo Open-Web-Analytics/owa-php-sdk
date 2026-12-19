@@ -34,7 +34,6 @@ class OwaClient {
         $this->config = [
 
             'instance_url'      => '',
-            'ns'                => 'owa_',
             'endpoint'          => 'api',
             'credentials'       => [],
             'debug'             => false,
@@ -68,38 +67,29 @@ class OwaClient {
     }
 
     /**
-     * Credentials for the REST API: an application password, or the legacy
-     * API key and auth key.
+     * The application password the REST API signs in with: an OWA user's
+     * named, revocable credential, created under My Preferences >
+     * Application Passwords and sent as `Authorization: Bearer`.
      *
-     * app_password is an OWA application password (OWA 2.x: My Preferences >
-     * Application Passwords), sent as `Authorization: Bearer`. api_key is the
-     * user's API key (their profile screen in OWA) and auth_key the install's
-     * OWA_AUTH_KEY constant from owa-config.php; together they sign the
-     * request. When both kinds are set, the application password is used.
-     *
-     * Looked up in order: the 'credentials' config array, the
-     * OWA_APP_PASSWORD / OWA_API_KEY / OWA_AUTH_KEY environment variables,
-     * constants of the same names, then the [defaults] or [default] section of
+     * Looked up in order: credentials['app_password'] in the config, the
+     * OWA_APP_PASSWORD environment variable, a constant of that name, then
+     * app_password in the [defaults] or [default] section of
      * ~/.owa/credentials.
      *
-     * @return array{app_password: string, api_key: string, auth_key: string}
+     * @return array{app_password: string}
      */
     public function getCredentials(): array {
 
         $credentials = $this->config['credentials'];
 
-        if ( is_array( $credentials ) && self::isComplete( $credentials ) ) {
+        if ( is_array( $credentials ) && ! empty( $credentials['app_password'] ) ) {
 
-            return self::normalizeCredentials( $credentials );
+            return [ 'app_password' => (string) $credentials['app_password'] ];
         }
 
-        $credentials = [
-            'app_password' => self::envOrConstant( 'OWA_APP_PASSWORD' ),
-            'api_key'      => self::envOrConstant( 'OWA_API_KEY' ),
-            'auth_key'     => self::envOrConstant( 'OWA_AUTH_KEY' ),
-        ];
+        $credentials = [ 'app_password' => self::envOrConstant( 'OWA_APP_PASSWORD' ) ];
 
-        if ( ! $credentials['app_password'] && ! $credentials['api_key'] && ! $credentials['auth_key'] ) {
+        if ( $credentials['app_password'] === '' ) {
 
             $credentials = $this->readCredentialsFile() ?? $credentials;
         }
@@ -107,28 +97,6 @@ class OwaClient {
         $this->config['credentials'] = $credentials;
 
         return $credentials;
-    }
-
-    /**
-     * @param array<string, mixed> $credentials
-     */
-    private static function isComplete( array $credentials ): bool {
-
-        return ! empty( $credentials['app_password'] )
-            || ( ! empty( $credentials['api_key'] ) && ! empty( $credentials['auth_key'] ) );
-    }
-
-    /**
-     * @param array<string, mixed> $credentials
-     * @return array{app_password: string, api_key: string, auth_key: string}
-     */
-    private static function normalizeCredentials( array $credentials ): array {
-
-        return [
-            'app_password' => (string) ( $credentials['app_password'] ?? '' ),
-            'api_key'      => (string) ( $credentials['api_key'] ?? '' ),
-            'auth_key'     => (string) ( $credentials['auth_key'] ?? '' ),
-        ];
     }
 
     private static function envOrConstant( string $name ): string {
@@ -144,7 +112,7 @@ class OwaClient {
     }
 
     /**
-     * @return array{app_password: string, api_key: string, auth_key: string}|null
+     * @return array{app_password: string}|null
      */
     private function readCredentialsFile(): ?array {
 
@@ -164,12 +132,12 @@ class OwaClient {
 
         $ini = parse_ini_file( $file, true, INI_SCANNER_RAW );
 
-        // [defaults] (what 1.0.x read), [default] (what its docs said), or bare keys
+        // [defaults], [default], or bare keys
         $section = is_array( $ini ) ? ( $ini['defaults'] ?? $ini['default'] ?? $ini ) : null;
 
-        if ( is_array( $section ) && self::isComplete( $section ) ) {
+        if ( is_array( $section ) && ! empty( $section['app_password'] ) && is_string( $section['app_password'] ) ) {
 
-            return self::normalizeCredentials( $section );
+            return [ 'app_password' => $section['app_password'] ];
         }
 
         return null;
@@ -201,95 +169,80 @@ class OwaClient {
     }
 
     /**
-     * Full URL of a REST request, exactly as it is sent and signed.
+     * Full URL of a REST request.
      *
-     * @param array{uri: string, query?: array<string, mixed>} $request
+     * The route travels in rest_params (`api/index.php?rest_params=base/v2/profiles`),
+     * which needs no rewrite rule on the OWA server. Path segments are
+     * percent-encoded.
+     *
+     * @param list<string>          $route route segments: module, version, name, then any ids
+     * @param array<string, mixed>  $query
      */
-    public function buildRequestUrl( array $request ): string {
+    public function buildRequestUrl( array $route, array $query = [] ): string {
 
-        $url = $this->getSetting( 'instance_url' ) . $this->getSetting( 'endpoint' ) . $request['uri'];
+        $rest_params = implode( '/', array_map( fn( $segment ) => rawurlencode( (string) $segment ), $route ) );
 
-        if ( ! empty( $request['query'] ) ) {
+        $url = $this->getSetting( 'instance_url' ) . $this->getSetting( 'endpoint' ) . '/index.php?rest_params=' . $rest_params;
 
-            $url .= '?' . http_build_query( $request['query'], '', '&', PHP_QUERY_RFC3986 );
+        if ( $query ) {
+
+            $url .= '&' . http_build_query( $query, '', '&', PHP_QUERY_RFC3986 );
         }
 
         return $url;
     }
 
     /**
-     * The X-SIGNATURE value OWA expects for a URL.
+     * Sends a REST request with the application password.
      *
-     * base64( sha256_hex( 'OWASIGNATURE' . api_key . url . Ymd(UTC) . auth_key ) ).
-     * OWA rebuilds the URL from the scheme, Host and REQUEST_URI it receives, so
-     * instance_url must use the same scheme, host and port the server sees.
+     * GET sends $query in the query string; POST and DELETE send $body as a
+     * JSON object.
      *
-     * @param string|array{uri: string, query?: array<string, mixed>} $url the URL, or a request array as makeRequest() takes
-     * @param array{api_key: string, auth_key: string}|array{} $credentials
+     * @param list<string>          $route route segments, e.g. [ 'base', 'v2', 'users', 'jordan' ]
+     * @param array<string, mixed>  $query
+     * @param array<string, mixed>  $body
+     * @return mixed the response's 'data', or null on failure (see getLastErrors())
      */
-    public function generateRequestSignature( string|array $url, array $credentials = [] ): string {
-
-        if ( is_array( $url ) ) {
-
-            $url = $this->buildRequestUrl( $url );
-        }
-
-        if ( ! $credentials ) {
-
-            $credentials = $this->getCredentials();
-        }
-
-        $date = gmdate( 'Ymd' );
-
-        return base64_encode( hash( 'sha256', 'OWASIGNATURE' . $credentials['api_key'] . $url . $date . $credentials['auth_key'] ) );
-    }
-
-    /**
-     * Sends a REST request, authenticated as getCredentials() describes.
-     *
-     * @param array{http_method: string, uri: string, query?: array<string, mixed>, form_params?: array<string, mixed>} $params
-     * @return mixed the envelope's 'data' member, or null on failure (see getLastErrors())
-     */
-    public function makeRequest( array $params ): mixed {
+    public function makeRequest( string $method, array $route, array $query = [], array $body = [] ): mixed {
 
         $this->last_errors = [];
 
-        $url = $this->buildRequestUrl( $params );
+        $url = $this->buildRequestUrl( $route, $query );
         $credentials = $this->getCredentials();
+        $path = self::loggableUrl( $url );
+
+        if ( $credentials['app_password'] === '' ) {
+
+            $this->last_errors = [ 'No application password: set credentials[app_password], OWA_APP_PASSWORD or ~/.owa/credentials' ];
+            error_log( sprintf( 'OWA SDK: %s %s failed: %s', $method, $path, $this->last_errors[0] ) );
+
+            return null;
+        }
+
+        // refused before sending: over http the password would travel in clear
+        if ( strtolower( (string) parse_url( $url, PHP_URL_SCHEME ) ) !== 'https' && ! $this->getSetting( 'allow_insecure_app_password' ) ) {
+
+            $this->last_errors = [ 'Application password not sent: instance_url is not https' ];
+            error_log( sprintf( 'OWA SDK: %s %s failed: %s', $method, $path, $this->last_errors[0] ) );
+
+            return null;
+        }
 
         $headers = [
-            'User-Agent'    => self::USER_AGENT,
+            'User-Agent'    => self::USER_AGENT . '/' . sdk::VERSION,
             'Accept'        => 'application/json',
+            'Authorization' => 'Bearer ' . $credentials['app_password'],
         ];
 
-        if ( $credentials['app_password'] !== '' ) {
+        $payload = null;
 
-            // refused before sending: over http the password would travel in clear
-            if ( strtolower( (string) parse_url( $url, PHP_URL_SCHEME ) ) !== 'https' && ! $this->getSetting( 'allow_insecure_app_password' ) ) {
+        if ( $method !== 'GET' && $method !== 'HEAD' ) {
 
-                $this->last_errors = [ 'Application password not sent: instance_url is not https' ];
-                error_log( sprintf( 'OWA SDK: %s %s failed: %s', $params['http_method'], strtok( $url, '?' ), $this->last_errors[0] ) );
-
-                return null;
-            }
-
-            $headers['Authorization'] = 'Bearer ' . $credentials['app_password'];
-
-        } else {
-
-            $headers['X-API-KEY'] = $credentials['api_key'];
-            $headers['X-SIGNATURE'] = $this->generateRequestSignature( $url, $credentials );
+            $headers['Content-Type'] = 'application/json';
+            $payload = json_encode( (object) $body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR );
         }
 
-        $body = null;
-
-        if ( ! empty( $params['form_params'] ) ) {
-
-            $headers['Content-Type'] = 'application/x-www-form-urlencoded';
-            $body = http_build_query( $this->ns( $params['form_params'] ), '', '&', PHP_QUERY_RFC3986 );
-        }
-
-        $res = $this->send( $params['http_method'], $url, $headers, $body );
+        $res = $this->send( $method, $url, $headers, $payload );
 
         if ( $res->status === 0 ) {
 
@@ -310,7 +263,7 @@ class OwaClient {
                 $this->last_errors[] = "HTTP {$res->status}";
             }
 
-            $this->logFailure( $params['http_method'], $url, $res );
+            $this->logFailure( $method, $url, $res );
 
             return null;
         }
@@ -347,15 +300,37 @@ class OwaClient {
 
         $what = $res->status === 0 ? $res->error : "HTTP {$res->status}";
 
-        error_log( sprintf( 'OWA SDK: %s %s failed: %s', $method, strtok( $url, '?' ), $what ) );
+        error_log( sprintf( 'OWA SDK: %s %s failed: %s', $method, self::loggableUrl( $url ), $what ) );
 
         sdk::debug( 'Response body: %s', $res->body );
+    }
+
+    /**
+     * A URL without its query string, but with the REST route kept: a log.php
+     * query carries visitor data and a REST query may carry filter values.
+     */
+    private static function loggableUrl( string $url ): string {
+
+        $base = (string) strtok( $url, '?' );
+        $query = (string) parse_url( $url, PHP_URL_QUERY );
+
+        if ( str_starts_with( $query, 'rest_params=' ) ) {
+
+            return $base . '?' . strtok( $query, '&' );
+        }
+
+        return $base;
     }
 
     /**
      * @return list<string>
      */
     private static function flattenErrors( mixed $error ): array {
+
+        if ( is_scalar( $error ) ) {
+
+            return [ (string) $error ];
+        }
 
         $out = [];
 
@@ -379,41 +354,6 @@ class OwaClient {
     public function getLastErrors(): array {
 
         return $this->last_errors;
-    }
-
-    /**
-     * @param array<string, mixed> $defaults
-     * @param array<string, mixed> $params
-     * @return array<string, mixed>
-     */
-    public static function setDefaultParams( array $defaults, array $params ): array {
-
-        return array_merge( $defaults, array_filter( $params, fn( $v ) => $v !== null && $v !== '' ) );
-    }
-
-    /**
-     * Prefixes a name, or every key of an array, with the namespace.
-     *
-     * @param array<string, mixed>|string $value
-     * @return array<string, mixed>|string
-     */
-    public function ns( array|string $value ): array|string {
-
-        $ns = $this->getSetting( 'ns' );
-
-        if ( is_array( $value ) ) {
-
-            $new = [];
-
-            foreach ( $value as $k => $v ) {
-
-                $new[ $ns . $k ] = $v;
-            }
-
-            return $new;
-        }
-
-        return $ns . trim( $value );
     }
 
     /**

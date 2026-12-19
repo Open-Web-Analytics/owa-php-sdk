@@ -1,6 +1,6 @@
 {
     "name": "open-web-analytics/owa-php-sdk",
-    "description": "PHP SDK for Open Web Analytics: server-side event tracking and the REST API.",
+    "description": "PHP SDK for Open Web Analytics 2.x: server-side event tracking and the REST API.",
     "keywords": ["open-web-analytics","owa","web-analytics","analytics"],
     "homepage": "https://www.openwebanalytics.com",
     "license": "GPL-2.0",

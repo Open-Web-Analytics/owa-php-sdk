@@ -10,15 +10,18 @@ namespace OwaSdk;
 /**
  * SDK entry point and client factory.
  *
- * `$sdk->createTracker()` and `$sdk->createSites()` resolve through the
- * service manifest in data/manifest.php.
+ * `$sdk->createTracker()`, `createProfiles()`, `createUsers()` and
+ * `createReports()` resolve through the service manifest in
+ * data/manifest.php.
  *
  * @method \OwaSdk\Tracker\TrackerClient createTracker(array $config = [])
- * @method \OwaSdk\Sites\SitesClient createSites(array $config = [])
+ * @method \OwaSdk\Profiles\ProfilesClient createProfiles(array $config = [])
+ * @method \OwaSdk\Users\UsersClient createUsers(array $config = [])
+ * @method \OwaSdk\Reports\ReportsClient createReports(array $config = [])
  */
 class sdk {
 
-    const VERSION = '1.2.0';
+    const VERSION = '2.0.0';
 
     private array $config;
 
