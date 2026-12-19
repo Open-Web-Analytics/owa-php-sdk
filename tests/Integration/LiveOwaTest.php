@@ -20,7 +20,9 @@ use PHPUnit\Framework\TestCase;
  * OWA_LIVE_DB_HOST, _PORT, _USER, _PASSWORD, _NAME   its database
  *
  * The suite fails without them. Run it against a scratch install only: it
- * adds and deletes a user.
+ * adds and deletes a user. Group `tracking` first; then build the cube
+ * (`php cli.php cmd=cube-rebuild`), which the report query of group `rest`
+ * reads.
  */
 class LiveOwaTest extends TestCase {
 
@@ -129,6 +131,7 @@ class LiveOwaTest extends TestCase {
         return $row['params'] ? (array) json_decode( (string) $row['params'], true ) : [];
     }
 
+    #[\PHPUnit\Framework\Attributes\Group( 'tracking' )]
     public function testEventsAreStoredAsSent(): void {
 
         $jar = [];
@@ -221,6 +224,7 @@ class LiveOwaTest extends TestCase {
         $this->assertSame( 'pro', json_decode( (string) $visitor['properties'], true )['plan']['v'] ?? null );
     }
 
+    #[\PHPUnit\Framework\Attributes\Group( 'tracking' )]
     public function testADelayedPurchaseWithoutAVisitorIsNotSent(): void {
 
         $_SERVER = [];
@@ -255,6 +259,7 @@ class LiveOwaTest extends TestCase {
         ] );
     }
 
+    #[\PHPUnit\Framework\Attributes\Group( 'rest' )]
     public function testRestRoutes(): void {
 
         /** @var \OwaSdk\Profiles\ProfilesClient $profiles */
@@ -283,16 +288,18 @@ class LiveOwaTest extends TestCase {
         $this->assertFalse( @$users->deleteUser( 'sdk-ci-user' ) );
         $this->assertSame( 404, $users->getLastResponse()?->status );
 
-        $rs = @$reports->query( [ 'siteId' => self::env( 'OWA_LIVE_SITE_ID' ), 'metrics' => [ 'sessions' ], 'dimensions' => [ 'pagePath' ], 'period' => 'last_seven_days' ] );
-        $status = $reports->getLastResponse()?->status;
+        // the page the tracking group sent, from the cube built since
+        $rs = $reports->query( [
+            'siteId'           => self::env( 'OWA_LIVE_SITE_ID' ),
+            'metrics'          => [ 'pageViews' ],
+            'dimensions'       => [ 'pagePath' ],
+            'dimensionFilters' => [ [ 'dimension' => 'pagePath', 'value' => '/search' ] ],
+            'period'           => 'last_seven_days',
+        ] );
 
-        // 409 until the Property's first cube build
-        $this->assertContains( $status, [ 200, 409 ], implode( ' ', $reports->getLastErrors() ) );
-
-        if ( $status === 200 ) {
-
-            $this->assertArrayHasKey( 'resultsRows', $rs );
-        }
+        $this->assertIsArray( $rs, implode( ' ', $reports->getLastErrors() ) );
+        $this->assertSame( '/search', $rs['resultsRows'][0]['pagePath']['value'] ?? null );
+        $this->assertGreaterThanOrEqual( 1, (int) ( $rs['resultsRows'][0]['pageViews']['value'] ?? 0 ) );
 
         $this->assertNull( @$reports->query( [ 'siteId' => self::env( 'OWA_LIVE_SITE_ID' ), 'metrics' => [ 'noSuchMetric' ] ] ) );
         $this->assertContains( $reports->getLastResponse()?->status, [ 400, 422 ] );

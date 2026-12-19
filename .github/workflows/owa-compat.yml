@@ -118,6 +118,14 @@ jobs:
       OWA_E2E_DB_TYPE: mysql
       OWA_E2E_HOST: 127.0.0.1
       OWA_E2E_PORT: '8964'
+      # the SDK's integration suite
+      OWA_LIVE_URL: http://127.0.0.1:8964/
+      OWA_LIVE_SITE_ID: e2e-tracker-harness
+      OWA_LIVE_DB_HOST: 127.0.0.1
+      OWA_LIVE_DB_PORT: '3306'
+      OWA_LIVE_DB_USER: root
+      OWA_LIVE_DB_PASSWORD: ''
+      OWA_LIVE_DB_NAME: owa_sdk_ci
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
@@ -168,16 +176,16 @@ jobs:
           echo "::add-mask::$token"
           echo "OWA_LIVE_APP_PASSWORD=$token" >> "$GITHUB_ENV"
 
-      - name: Integration tests
-        env:
-          OWA_LIVE_URL: http://127.0.0.1:8964/
-          OWA_LIVE_SITE_ID: e2e-tracker-harness
-          OWA_LIVE_DB_HOST: 127.0.0.1
-          OWA_LIVE_DB_PORT: '3306'
-          OWA_LIVE_DB_USER: root
-          OWA_LIVE_DB_PASSWORD: ''
-          OWA_LIVE_DB_NAME: owa_sdk_ci
-        run: composer run-script test:integration
+      - name: Integration tests (tracking)
+        run: vendor/bin/phpunit --testsuite integration --group tracking
+
+      # a Property's cube is made from its first data; the report query reads it
+      - name: Build the reporting cube
+        working-directory: owa
+        run: php cli.php cmd=cube-rebuild
+
+      - name: Integration tests (REST)
+        run: vendor/bin/phpunit --testsuite integration --group rest
 
       - name: OWA's logs
         if: failure()
