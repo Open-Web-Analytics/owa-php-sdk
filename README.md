@@ -237,6 +237,8 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
   | `setPageType( $type )` | the content group | `setContentGroup()` |
   | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
   | `getCustomVar()`, `deleteCustomVar()` | nothing; `getCustomVar()` returns `''` | |
+  | `setProperty( $name, $value )` | a property under the name given | `setEventProperty()`, `setUserProperty()`; a built-in such as `page_location` on the `TrackingEvent` |
+  | `createSiteId( $value )` | the md5 of `$value`, as 1.x made site ids | the tracking id OWA assigns |
 | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
 - `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
