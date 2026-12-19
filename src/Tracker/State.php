@@ -12,12 +12,12 @@ use OwaSdk\sdk as sdk;
 /**
  * State Store Class
  *
- * Reads and writes the same cookies as the OWA 1.14 JavaScript tracker
+ * Reads and writes the same cookies as the OWA 2.x JavaScript tracker
  * (modules/Base/src/common/StateManager.js), so a visitor tracked by both
  * keeps one visitor id and one session.
  *
  * Cookie contract:
- *   - name: <ns><store>, e.g. owa_v, owa_c, owa_s_<siteId>
+ *   - name: <ns><store>, e.g. owa_v, owa_s_<siteId>
  *   - value: JSON object, encoded with JavaScript escape() semantics
  *   - every object carries 'sv' (store version) and 'cdh' (cookie domain hash)
  *   - a cookie with a newer 'sv', or a missing or foreign 'cdh', is ignored
@@ -314,6 +314,33 @@ class State {
         $this->writeCookie( $store, '', time() - 86400 * 2 );
 
         unset( $this->cookies[ $name ] );
+    }
+
+    /**
+     * Expires every tracker cookie the request carries: the visitor store, each
+     * per-site session store, and the legacy s, b and c stores. As the JS
+     * tracker's Util.eraseTrackerCookies(), run when a privacy signal is
+     * honoured. Erased on the cookie domain.
+     */
+    public function eraseTrackerCookies(): void {
+
+        $ns = (string) $this->getSetting( 'ns' );
+
+        foreach ( array_keys( $this->cookies ) as $name ) {
+
+            $name = (string) $name;
+
+            if ( ! str_starts_with( $name, $ns ) || ! preg_match( '/^(v|b|c|s(_.+)?)$/', substr( $name, strlen( $ns ) ) ) ) {
+
+                continue;
+            }
+
+            $store = substr( $name, strlen( $ns ) );
+
+            $this->writeCookie( $store, '', time() - 86400 * 2 );
+
+            unset( $this->cookies[ $name ], $this->stores[ $store ], $this->loaded[ $store ] );
+        }
     }
 
     public function getCookieDomainHash( string $domain = '' ): string {

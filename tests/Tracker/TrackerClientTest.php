@@ -75,6 +75,12 @@ class TrackerClientTest extends TestCase {
         return null;
     }
 
+    private function assertJsId( string $id, string $what ): void {
+
+        $this->assertMatchesRegularExpression( '/^\d{19}$/', $id, $what );
+        $this->assertGreaterThanOrEqual( 1 << 62, (int) $id, "$what is in [2^62, 2^63)" );
+    }
+
     public function testFirstPageViewOfNewVisitor(): void {
 
         $tracker = $this->tracker();
@@ -88,114 +94,122 @@ class TrackerClientTest extends TestCase {
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'base.page_request', $p['owa_event_type'] );
-        $this->assertSame( self::SITE, $p['owa_site_id'] );
-        $this->assertSame( 'Products', $p['owa_page_title'] );
-        $this->assertSame( 'https://www.example.com/products?id=7', $p['owa_page_url'] );
-        $this->assertSame( 'https://www.example.com/products?id=7', $p['owa_landing_url'] );
-        $this->assertMatchesRegularExpression( '/^\d{19}$/', $p['owa_visitor_id'] );
-        $this->assertMatchesRegularExpression( '/^\d{19}$/', $p['owa_session_id'] );
-        $this->assertSame( 'true', $p['owa_is_new_session'] );
-        $this->assertSame( 'true', $p['owa_is_new_session_start'] );
-        $this->assertSame( 'true', $p['owa_is_new_visitor'] );
-        $this->assertSame( 'true', $p['owa_is_new_visitor_created'] );
-        $this->assertSame( '0', $p['owa_nps'] );
-        $this->assertSame( '', $p['owa_last_req'] );
-        $this->assertSame( $p['owa_timestamp'], $p['owa_fsts'] );
-        $this->assertSame( $p['owa_timestamp'], $p['owa_sts'] );
+        $this->assertSame( 'page_view', $p['event_type'] );
+        $this->assertSame( '2', $p['beacon_version'] );
+        $this->assertSame( self::SITE, $p['site_id'] );
+        $this->assertSame( 'Products', $p['page_title'] );
+        $this->assertSame( 'https://www.example.com/products?id=7', $p['page_location'] );
+        $this->assertJsId( $p['visitor_id'], 'visitor_id' );
+        $this->assertJsId( $p['session_id'], 'session_id' );
+        $this->assertSame( 'true', $p['is_new_session_start'] );
+        $this->assertSame( 'true', $p['is_new_visitor_created'] );
+        $this->assertSame( '0', $p['nps'] );
+        $this->assertSame( '1', $p['event_seq'] );
+        $this->assertSame( $p['fsts'], $p['sts'] );
+        $this->assertEqualsWithDelta( time(), (int) $p['sts'], 5 );
 
-        // dropped by OWA 1.14 or no longer sent by its tracker
-        foreach ( [ 'dsfs', 'dsps', 'medium', 'source', 'search_terms', 'HTTP_USER_AGENT', 'ip_address', 'attribs', 'prior_session_id', 'psts' ] as $gone ) {
+        // not in the 2.x beacon: OWA would drop them
+        foreach ( [ 'page_url', 'guid', 'timestamp', 'last_req', 'is_new_session', 'is_new_visitor', 'landing_url',
+                    'session_referer', 'attribs', 'prior_session_id', 'psts', 'HTTP_USER_AGENT', 'ip_address' ] as $gone ) {
 
-            $this->assertArrayNotHasKey( 'owa_' . $gone, $p, $gone );
+            $this->assertArrayNotHasKey( $gone, $p, $gone );
+        }
+
+        foreach ( array_keys( $p ) as $name ) {
+
+            $this->assertStringStartsNotWith( 'owa_', $name, 'log.php params carry no prefix' );
         }
 
         $v = $this->cookieValue( 'owa_v' );
-        $this->assertSame( $p['owa_visitor_id'], $v['vid'] );
+        $this->assertSame( $p['visitor_id'], $v['vid'] );
         $this->assertSame( '0', $v['nps'] );
         $this->assertSame( 1, $v['sv'] );
         $this->assertSame( State::crc32AsHex( '.example.com' ), $v['cdh'] );
 
         $s = $this->cookieValue( 'owa_s_' . self::SITE );
-        $this->assertSame( $p['owa_session_id'], $s['sid'] );
-        $this->assertSame( (int) $p['owa_timestamp'], $s['last_req'] );
-        $this->assertSame( '', $s['prior_last_req'] );
-        $this->assertTrue( $s['is_new_visitor'] );
+        $this->assertSame( $p['session_id'], $s['sid'] );
+        $this->assertSame( 1, $s['seq'] );
+        $this->assertSame( (int) $p['sts'], $s['last_req'] );
     }
 
     public function testContinuesSessionFromJsTrackerCookies(): void {
 
         $now = time();
         $tracker = $this->tracker( [
-            'owa_v' => [ $this->jsCookie( [ 'vid' => '1700000000123456789', 'fsts' => $now - 86400 * 3, 'nps' => '2' ] ) ],
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789', 'fsts' => $now - 86400 * 3, 'nps' => '2', 'user_id' => 'member-17' ] ) ],
             'owa_s_' . self::SITE => [ $this->jsCookie( [
-                'sid' => '1700000000987654321',
+                'sid' => '5000000000987654321',
                 'last_req' => $now - 60,
-                'prior_last_req' => $now - 86400,
                 'sts' => $now - 300,
-                'psts' => $now - 86400 - 600,
-                'prior_session_id' => '1690000000111111111',
-                'referer' => 'https://search.example.net/?q=a+b',
-                'landing_url' => 'https://www.example.com/?owa_medium=email',
+                'seq' => 4,
+                'prior_last_req' => $now - 86400,
             ] ) ],
         ] );
 
         $tracker->trackPageView();
         $p = $this->transport->lastParams();
 
-        $this->assertSame( '1700000000123456789', $p['owa_visitor_id'] );
-        $this->assertSame( '1700000000987654321', $p['owa_session_id'] );
-        $this->assertSame( '2', $p['owa_nps'] );
-        $this->assertSame( (string) ( $now - 86400 ), $p['owa_last_req'] );
-        $this->assertSame( (string) ( $now - 300 ), $p['owa_sts'] );
-        $this->assertSame( '1690000000111111111', $p['owa_prior_session_id'] );
-        // '+' survives: escape() leaves it raw and $_COOKIE would have made it a space
-        $this->assertSame( 'https://search.example.net/?q=a+b', $p['owa_session_referer'] );
-        $this->assertSame( 'https://www.example.com/?owa_medium=email', $p['owa_landing_url'] );
+        $this->assertSame( '5000000000123456789', $p['visitor_id'] );
+        $this->assertSame( '5000000000987654321', $p['session_id'] );
+        $this->assertSame( 'member-17', $p['user_id'] );
+        $this->assertSame( '2', $p['nps'] );
+        $this->assertSame( (string) ( $now - 300 ), $p['sts'] );
+        $this->assertSame( '5', $p['event_seq'], 'counts on from the JS tracker' );
 
-        foreach ( [ 'is_new_session', 'is_new_session_start', 'is_new_visitor', 'is_new_visitor_created' ] as $flag ) {
+        foreach ( [ 'is_new_session_start', 'is_new_visitor_created' ] as $flag ) {
 
-            $this->assertArrayNotHasKey( 'owa_' . $flag, $p, $flag );
+            $this->assertArrayNotHasKey( $flag, $p, $flag );
         }
 
         $s = $this->cookieValue( 'owa_s_' . self::SITE );
-        $this->assertSame( '1700000000987654321', $s['sid'] );
+        $this->assertSame( '5000000000987654321', $s['sid'] );
+        $this->assertSame( 5, $s['seq'] );
         $this->assertGreaterThanOrEqual( $now, $s['last_req'] );
+        $this->assertSame( $now - 86400, $s['prior_last_req'], 'keys the JS tracker wrote are kept' );
     }
 
     public function testExpiredSessionStartsNewOneAndIncrementsPriorSessions(): void {
 
         $now = time();
         $tracker = $this->tracker( [
-            'owa_v' => [ $this->jsCookie( [ 'vid' => '1700000000123456789', 'fsts' => $now - 86400 * 10, 'nps' => '0' ] ) ],
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789', 'fsts' => $now - 86400 * 10, 'nps' => '0' ] ) ],
             'owa_s_' . self::SITE => [ $this->jsCookie( [
-                'sid' => '1700000000987654321',
+                'sid' => '5000000000987654321',
                 'last_req' => $now - 3600,
                 'sts' => $now - 4000,
-                'referer' => 'https://old.example.net/',
-                'cv2' => 'plan=old',
+                'seq' => 9,
             ] ) ],
         ] );
 
         $tracker->trackPageView();
         $p = $this->transport->lastParams();
 
-        $this->assertNotSame( '1700000000987654321', $p['owa_session_id'] );
-        $this->assertSame( '1700000000987654321', $p['owa_prior_session_id'] );
-        $this->assertSame( (string) ( $now - 4000 ), $p['owa_psts'] );
-        $this->assertSame( (string) ( $now - 3600 ), $p['owa_last_req'] );
+        $this->assertNotSame( '5000000000987654321', $p['session_id'] );
         // "0" is truthy in JS; the 1.0.x SDK reset it to "0" on every session
-        $this->assertSame( '1', $p['owa_nps'] );
-        $this->assertSame( 'true', $p['owa_is_new_session'] );
-        $this->assertArrayNotHasKey( 'owa_is_new_visitor', $p );
-
-        // the ended session's values are discarded
-        $this->assertArrayNotHasKey( 'owa_cv2', $p );
-        $this->assertArrayNotHasKey( 'owa_session_referer', $p );
+        $this->assertSame( '1', $p['nps'] );
+        $this->assertSame( 'true', $p['is_new_session_start'] );
+        $this->assertArrayNotHasKey( 'is_new_visitor_created', $p );
+        $this->assertSame( '1', $p['event_seq'], 'the count restarts with the session' );
+        $this->assertEqualsWithDelta( $now, (int) $p['sts'], 5 );
 
         $s = $this->cookieValue( 'owa_s_' . self::SITE );
-        $this->assertSame( $p['owa_session_id'], $s['sid'] );
-        $this->assertArrayNotHasKey( 'cv2', $s );
+        $this->assertSame( $p['session_id'], $s['sid'] );
+        $this->assertSame( 1, $s['seq'] );
+    }
+
+    public function testNewVisitorStartsNewSessionWhateverTheSessionStoreSays(): void {
+
+        $now = time();
+        $tracker = $this->tracker( [
+            'owa_s_' . self::SITE => [ $this->jsCookie( [ 'sid' => '5000000000987654321', 'last_req' => $now - 30, 'sts' => $now - 60 ] ) ],
+        ] );
+
+        $tracker->trackPageView();
+        $p = $this->transport->lastParams();
+
+        $this->assertNotSame( '5000000000987654321', $p['session_id'] );
+        $this->assertSame( 'true', $p['is_new_visitor_created'] );
+        $this->assertSame( 'true', $p['is_new_session_start'] );
     }
 
     public function testSessionCookieIsNotWrittenWhenLogRequestFails(): void {
@@ -203,17 +217,19 @@ class TrackerClientTest extends TestCase {
         $this->transport->queue( new Response( 503 ) );
         $tracker = $this->tracker();
 
-        $this->assertFalse( $tracker->trackPageView() );
+        $this->assertFalse( @$tracker->trackPageView() );
         $this->assertNull( $this->cookieValue( 'owa_s_' . self::SITE ) );
         $this->assertIsArray( $this->cookieValue( 'owa_v' ) );
         $this->assertSame( [ 'HTTP 503' ], $tracker->getLastErrors() );
     }
 
-    public function testRedirectFromPostIsAccepted(): void {
+    public function testNoContentAndRedirectAreAccepted(): void {
 
-        $this->transport->queue( new Response( 302 ) );
+        $this->transport->queue( new Response( 204 ), new Response( 302 ) );
+        $tracker = $this->tracker();
 
-        $this->assertTrue( $this->tracker()->trackPageView() );
+        $this->assertTrue( $tracker->trackPageView() );
+        $this->assertTrue( $tracker->trackAction( 'signup' ) );
     }
 
     public function testSessionCookieIsNotWrittenOnTransportFailure(): void {
@@ -232,104 +248,68 @@ class TrackerClientTest extends TestCase {
         $hash = State::crc32AsHex( '.example.com' );
         $legacy = rawurlencode( "sid=>1600000000111222333|||last_req=>" . ( $now - 30 ) . "|||cdh=>$hash" );
 
-        $tracker = $this->tracker( [ 'owa_s' => [ $legacy ] ] );
+        $tracker = $this->tracker( [
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789' ] ) ],
+            'owa_s' => [ $legacy ],
+        ] );
         $tracker->trackPageView();
 
-        $this->assertSame( '1600000000111222333', $this->transport->lastParams()['owa_session_id'] );
+        $this->assertSame( '1600000000111222333', $this->transport->lastParams()['session_id'] );
         $this->assertSame( '', $this->cookieValue( 'owa_s' ), 'legacy cookie erased' );
         $this->assertSame( '1600000000111222333', $this->cookieValue( 'owa_s_' . self::SITE )['sid'] );
     }
 
-    public function testCollapsesLegacySessionCustomVarStore(): void {
+    public function testLegacyCustomVarStoreIsErasedAndNotSent(): void {
 
         $now = time();
         $tracker = $this->tracker( [
-            'owa_s_' . self::SITE => [ $this->jsCookie( [ 'sid' => '1700000000987654321', 'last_req' => $now - 30 ] ) ],
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789' ] ) ],
+            'owa_s_' . self::SITE => [ $this->jsCookie( [ 'sid' => '5000000000987654321', 'last_req' => $now - 30 ] ) ],
             'owa_b' => [ $this->jsCookie( [ 'cv3' => 'tier=gold' ] ) ],
         ] );
 
         $tracker->trackPageView();
 
-        $this->assertSame( 'tier=gold', $this->transport->lastParams()['owa_cv3'] );
+        $this->assertArrayNotHasKey( 'cv3', $this->transport->lastParams() );
         $this->assertSame( '', $this->cookieValue( 'owa_b' ) );
     }
 
     public function testIgnoresCookiesHashedToAnotherDomain(): void {
 
-        $now = time();
         $tracker = $this->tracker( [
-            'owa_v' => [ $this->jsCookie( [ 'vid' => '1700000000123456789' ], '.other.org' ) ],
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789' ], '.other.org' ) ],
         ] );
 
         $tracker->trackPageView();
 
-        $this->assertNotSame( '1700000000123456789', $this->transport->lastParams()['owa_visitor_id'] );
+        $this->assertNotSame( '5000000000123456789', $this->transport->lastParams()['visitor_id'] );
     }
 
-    public function testCampaignTouchIsRecordedAndSent(): void {
+    public function testCampaignTagsTravelInThePageLocation(): void {
 
-        $_SERVER['REQUEST_URI'] = '/?OWA_MEDIUM=email&owa_campaign=fall&owa_source=newsletter&owa_ad=banner1';
+        $_SERVER['REQUEST_URI'] = '/?utm_medium=email&owa_campaign=fall';
 
-        $tracker = $this->tracker();
-        $tracker->trackPageView();
-
+        $this->tracker()->trackPageView();
         $p = $this->transport->lastParams();
-        $touch = [ 'md' => 'email', 'cn' => 'fall', 'sr' => 'newsletter', 'ad' => 'banner1', 'at' => '(not set)' ];
 
-        $this->assertSame( [ $touch ], json_decode( $p['owa_attribs'], true ) );
-        $this->assertSame( [ $touch ], $this->cookieValue( 'owa_c' )['attribs'] );
-        $this->assertEqualsWithDelta( time() + 60 * 86400, $this->lastWrite( 'owa_c' )['options']['expires'], 5 );
-    }
-
-    public function testDirectAttributionKeepsFiveMostRecentTouches(): void {
-
-        $_SERVER['REQUEST_URI'] = '/?owa_medium=cpc';
-
-        $prior = [];
-
-        for ( $i = 1; $i <= 5; $i++ ) {
-
-            $prior[] = [ 'md' => "m$i" ];
-        }
-
-        $tracker = $this->tracker( [ 'owa_c' => [ $this->jsCookie( [ 'attribs' => $prior ] ) ] ] );
-        $tracker->trackPageView();
-
-        $attribs = $this->cookieValue( 'owa_c' )['attribs'];
-
-        $this->assertCount( 5, $attribs );
-        $this->assertSame( 'm2', $attribs[0]['md'] );
-        $this->assertSame( 'cpc', $attribs[4]['md'] );
-    }
-
-    public function testOriginalAttributionKeepsFirstTouch(): void {
-
-        $_SERVER['REQUEST_URI'] = '/?owa_medium=cpc';
-
-        $tracker = $this->tracker(
-            [ 'owa_c' => [ $this->jsCookie( [ 'attribs' => [ [ 'md' => 'email' ] ] ] ) ] ],
-            [ 'trafficAttributionMode' => 'original' ]
-        );
-        $tracker->trackPageView();
-
-        $this->assertNull( $this->cookieValue( 'owa_c' ), 'history untouched' );
-        $this->assertSame( [ [ 'md' => 'email' ] ], json_decode( $this->transport->lastParams()['owa_attribs'], true ) );
-    }
-
-    public function testLegacyCampaignTouchesAreReadUnderCurrentKeys(): void {
-
-        $tracker = $this->tracker( [ 'owa_c' => [ $this->jsCookie( [ 'attribs' => [
-            [ 'medium' => 'email', 'campaign' => 'spring', 'ts' => 1600000000 ],
-        ] ] ) ] ] );
-        $tracker->trackPageView();
-
-        $this->assertSame( [ [ 'md' => 'email', 'cn' => 'spring' ] ], json_decode( $this->transport->lastParams()['owa_attribs'], true ) );
+        $this->assertSame( 'https://www.example.com/?utm_medium=email&owa_campaign=fall', $p['page_location'] );
+        $this->assertArrayNotHasKey( 'attribs', $p );
+        $this->assertNull( $this->cookieValue( 'owa_c' ), 'no attribution cookie: OWA attributes on the server' );
     }
 
     public function testForwardsVisitorHeaders(): void {
 
-        $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7';
-        $_SERVER['HTTP_ACCEPT_LANGUAGE'] = 'de-DE,de;q=0.9';
+        $_SERVER += [
+            'HTTP_X_FORWARDED_FOR'      => '198.51.100.7',
+            'HTTP_ACCEPT_LANGUAGE'      => 'de-DE,de;q=0.9',
+            'HTTP_ACCEPT_ENCODING'      => 'gzip, deflate, br, zstd',
+            'HTTP_SEC_FETCH_SITE'       => 'none',
+            'HTTP_SEC_FETCH_MODE'       => 'navigate',
+            'HTTP_SEC_FETCH_DEST'       => 'document',
+            'HTTP_SEC_CH_UA'            => '"Chromium";v="140", "Not=A?Brand";v="24"',
+            'HTTP_SEC_CH_UA_MOBILE'     => '?0',
+            'HTTP_SEC_CH_UA_PLATFORM'   => '"Linux"',
+        ];
 
         $this->tracker()->trackPageView();
         $h = $this->transport->last()['headers'];
@@ -337,6 +317,25 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 'Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0', $h['User-Agent'] );
         $this->assertSame( '198.51.100.7, 203.0.113.9', $h['X-Forwarded-For'] );
         $this->assertSame( 'de-DE,de;q=0.9', $h['Accept-Language'] );
+        $this->assertSame( 'gzip, deflate, br, zstd', $h['Accept-Encoding'] );
+        $this->assertSame( 'navigate', $h['Sec-Fetch-Mode'] );
+        $this->assertSame( 'none', $h['Sec-Fetch-Site'] );
+        $this->assertSame( 'document', $h['Sec-Fetch-Dest'] );
+        $this->assertSame( '"Chromium";v="140", "Not=A?Brand";v="24"', $h['Sec-CH-UA'] );
+        $this->assertSame( '?0', $h['Sec-CH-UA-Mobile'] );
+        $this->assertSame( '"Linux"', $h['Sec-CH-UA-Platform'] );
+        $this->assertSame( 'https://www.example.com/', $h['Referer'], 'the page origin' );
+    }
+
+    public function testBrowserHeadersTheVisitorDidNotSendAreNotInvented(): void {
+
+        $this->tracker()->trackPageView();
+        $h = $this->transport->last()['headers'];
+
+        foreach ( [ 'Sec-Fetch-Mode', 'Sec-CH-UA', 'Accept-Encoding', 'Accept-Language' ] as $header ) {
+
+            $this->assertArrayNotHasKey( $header, $h, $header );
+        }
     }
 
     public function testExplicitIpAndUserAgentWin(): void {
@@ -352,54 +351,181 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 'Custom/1.0', $h['User-Agent'] );
     }
 
-    public function testStatelessEventDoesNotForwardRequestIdentity(): void {
+    public function testDelayedTransactionCarriesItsVisitorAndSessionOnly(): void {
+
+        $_SERVER['HTTP_SEC_FETCH_MODE'] = 'navigate';
 
         $tracker = $this->tracker();
-        $tracker->addTransaction( 'order-9', 'web', 10.5, 1, 2, 'stripe', 'DE', 'BE', 'Berlin', '', '1700000000987654321' );
-        $tracker->trackTransaction();
+        $tracker->addTransaction( 'order-9', 'web', 10.5, 1, 2, 'stripe', 'DE', 'BE', 'Berlin', '', '5000000000987654321', '5000000000123456789' );
+        $tracker->addTransactionLineItem( 'order-9', 'SKU-1', 'Mug', 'kitchen', 10, 2 );
+
+        $this->assertTrue( $tracker->trackTransaction() );
 
         $req = $this->transport->last();
         $p = $this->transport->lastParams();
 
+        $this->assertSame( 'purchase', $p['event_type'] );
+        $this->assertSame( '5000000000987654321', $p['session_id'] );
+        $this->assertSame( '5000000000123456789', $p['visitor_id'] );
+        $this->assertSame( '2', $p['beacon_version'] );
+        $this->assertSame( 'SKU-1', $p['ct_line_items'][0]['item_id'] );
+        $this->assertArrayNotHasKey( 'event_seq', $p );
+        $this->assertArrayNotHasKey( 'original_session_id', $p );
         $this->assertSame( TrackerClient::USER_AGENT, $req['headers']['User-Agent'] );
         $this->assertArrayNotHasKey( 'X-Forwarded-For', $req['headers'] );
-        $this->assertSame( '1700000000987654321', $p['owa_original_session_id'] );
-        $this->assertArrayNotHasKey( 'owa_visitor_id', $p );
+        $this->assertArrayNotHasKey( 'Sec-Fetch-Mode', $req['headers'] );
         $this->assertSame( [], $this->written, 'stateless tracking sets no cookies' );
     }
 
-    public function testTransactionUsesCtAddressFieldsAndNestedLineItems(): void {
+    public function testDelayedTransactionWithoutVisitorIdIsNotSent(): void {
+
+        $tracker = $this->tracker();
+        $tracker->addTransaction( 'order-9', 'web', 10.5, 0, 0, '', '', '', '', '', '5000000000987654321' );
+
+        $this->assertFalse( $tracker->trackTransaction() );
+        $this->assertSame( [ 'Not sent: the event has no visitor_id.' ], $tracker->getLastErrors() );
+        $this->assertSame( [], $this->transport->requests );
+    }
+
+    public function testTransactionSendsPurchaseWithItemsAndNoBillingAddress(): void {
 
         $tracker = $this->tracker();
         $tracker->addTransaction( 1001, 'web', '25.00', 0, 5, 'paypal', 'US', 'CA', 'Oakland' );
-        $tracker->addTransactionLineItem( 1001, 'SKU-1', 'Mug', 'kitchen', 10, 2 );
+
+        $this->assertTrue( $tracker->addTransactionLineItem( 1001, 'SKU-1', 'Mug', 'kitchen', '10.5', 2 ) );
+        $this->assertTrue( $tracker->addTransactionLineItem( 1001, '', 'Gift wrap' ) );
+        $this->assertFalse( $tracker->addTransactionLineItem( 1001 ), 'neither sku nor name' );
+
         $tracker->trackTransaction();
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'purchase', $p['event_type'] );
+        $this->assertSame( '1001', $p['ct_order_id'] );
+        $this->assertSame( '25.00', $p['ct_total'] );
+        $this->assertSame( '5', $p['ct_shipping'] );
+        $this->assertSame( 'paypal', $p['ct_gateway'] );
+
+        foreach ( [ 'ct_country', 'ct_state', 'ct_city' ] as $gone ) {
+
+            $this->assertArrayNotHasKey( $gone, $p, $gone );
+        }
+
+        $this->assertSame( [
+            [ 'item_id' => 'SKU-1', 'item_name' => 'Mug', 'item_category' => 'kitchen', 'price' => '10.5', 'quantity' => '2' ],
+            [ 'item_name' => 'Gift wrap' ],
+        ], $p['ct_line_items'] );
+        $this->assertArrayHasKey( 'session_id', $p );
+    }
+
+    public function testLineItemWithoutTransactionIsRefused(): void {
+
+        $this->assertFalse( $this->tracker()->addTransactionLineItem( 1, 'SKU-1' ) );
+    }
+
+    public function testTrackPurchase(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertTrue( $tracker->trackPurchase( [
+            'transaction_id' => ' T-77 ',
+            'value'          => 30,
+            'tax'            => '2.40',
+            'shipping'       => 'n/a',
+            'currency'       => 'eur',
+            'affiliation'    => 'web shop',
+            'coupon'         => 'SPRING',
+            'items'          => [
+                [ 'item_id' => 'SKU-1', 'price' => 15, 'quantity' => 2, 'discount' => 1, 'colour' => 'red' ],
+                [ 'price' => 3 ],
+            ],
+        ] ) );
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'ecommerce.transaction', $p['owa_event_type'] );
-        $this->assertSame( 'US', $p['owa_ct_country'] );
-        $this->assertSame( 'CA', $p['owa_ct_state'] );
-        $this->assertSame( 'Oakland', $p['owa_ct_city'] );
-        $this->assertArrayNotHasKey( 'owa_country', $p );
-        $this->assertSame( 'SKU-1', $p['owa_ct_line_items'][0]['li_sku'] );
-        $this->assertSame( '2', $p['owa_ct_line_items'][0]['li_quantity'] );
-        $this->assertArrayHasKey( 'owa_session_id', $p );
+        $this->assertSame( 'purchase', $p['event_type'] );
+        $this->assertSame( 'T-77', $p['ct_order_id'] );
+        $this->assertSame( '30', $p['ct_value'] );
+        $this->assertSame( '2.40', $p['ct_tax'] );
+        $this->assertArrayNotHasKey( 'ct_shipping', $p, 'not a number' );
+        $this->assertSame( 'EUR', $p['currency'] );
+        $this->assertSame( 'web shop', $p['ct_order_source'] );
+        $this->assertSame( 'SPRING', $p['coupon'] );
+        $this->assertSame( [ [ 'item_id' => 'SKU-1', 'price' => '15', 'quantity' => '2', 'discount' => '1' ] ], $p['ct_line_items'] );
     }
 
-    public function testRespectsDoNotTrack(): void {
+    public function testTrackPurchaseLaterForAStoredVisitor(): void {
 
-        $_SERVER['HTTP_DNT'] = '1';
         $tracker = $this->tracker();
 
-        $this->assertFalse( $tracker->trackPageView() );
-        $this->assertSame( [], $this->transport->requests );
+        $this->assertTrue( $tracker->trackPurchase( [
+            'transaction_id' => 'T-78',
+            'value'          => 9,
+            'visitor_id'     => '5000000000123456789',
+            'session_id'     => '5000000000987654321',
+        ] ) );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( '5000000000123456789', $p['visitor_id'] );
+        $this->assertSame( '5000000000987654321', $p['session_id'] );
         $this->assertSame( [], $this->written );
     }
 
-    public function testDoNotTrackCanBeIgnored(): void {
+    public function testTrackRefund(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertTrue( $tracker->trackRefund( [ 'transaction_id' => 'T-77', 'value' => 30, 'currency' => 'EUR', 'coupon' => 'ignored' ] ) );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'refund', $p['event_type'] );
+        $this->assertSame( 'T-77', $p['ct_order_id'] );
+        $this->assertSame( '30', $p['ct_value'] );
+        $this->assertArrayNotHasKey( 'ct_line_items', $p, 'no items: the whole purchase' );
+        $this->assertArrayNotHasKey( 'coupon', $p );
+    }
+
+    public function testOrderWithoutTransactionIdIsNotSent(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertFalse( $tracker->trackPurchase( [ 'value' => 3 ] ) );
+        $this->assertSame( [ 'Not sent: a purchase needs a transaction_id.' ], $tracker->getLastErrors() );
+        $this->assertSame( [], $this->transport->requests );
+    }
+
+    public function testRespectsDoNotTrackAndErasesTrackerCookies(): void {
 
         $_SERVER['HTTP_DNT'] = '1';
+        $tracker = $this->tracker( [
+            'owa_v' => [ $this->jsCookie( [ 'vid' => '5000000000123456789' ] ) ],
+            'owa_s_' . self::SITE => [ $this->jsCookie( [ 'sid' => '5000000000987654321' ] ) ],
+            'owa_c' => [ $this->jsCookie( [ 'attribs' => [] ] ) ],
+            'owa_overlay' => [ 'keep' ],
+        ] );
+
+        $this->assertFalse( $tracker->trackPageView() );
+        $this->assertSame( [], $this->transport->requests );
+
+        $erased = array_column( $this->written, 'value', 'name' );
+        ksort( $erased );
+
+        $this->assertSame( [ 'owa_c' => '', 'owa_s_' . self::SITE => '', 'owa_v' => '' ], $erased );
+    }
+
+    public function testRespectsGlobalPrivacyControl(): void {
+
+        $_SERVER['HTTP_SEC_GPC'] = '1';
+
+        $this->assertFalse( $this->tracker()->trackPageView() );
+        $this->assertSame( [], $this->transport->requests );
+    }
+
+    public function testPrivacySignalsCanBeIgnored(): void {
+
+        $_SERVER['HTTP_DNT'] = '1';
+        $_SERVER['HTTP_SEC_GPC'] = '1';
 
         $this->assertTrue( $this->tracker( [], [ 'respect_do_not_track' => false ] )->trackPageView() );
     }
@@ -411,12 +537,13 @@ class TrackerClientTest extends TestCase {
 
         $this->assertFalse( $tracker->trackPageView() );
         $this->assertSame( [], $this->transport->requests );
+        $this->assertSame( [ 'No site id set. Call setSiteId() before tracking.' ], $tracker->getLastErrors() );
     }
 
     public function testLongPayloadIsPosted(): void {
 
         $tracker = $this->tracker();
-        $tracker->setProperty( 'notes', str_repeat( 'x', 2500 ) );
+        $tracker->setEventProperty( 'notes', str_repeat( 'x', 2500 ) );
         $tracker->trackPageView();
 
         $req = $this->transport->last();
@@ -424,7 +551,7 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 'POST', $req['method'] );
         $this->assertSame( 'https://owa.example.com/owa/log.php', $req['url'] );
         $this->assertSame( 'application/x-www-form-urlencoded', $req['headers']['Content-Type'] );
-        $this->assertSame( 'base.page_request', $this->transport->lastParams()['owa_event_type'] );
+        $this->assertSame( 'page_view', $this->transport->lastParams()['event_type'] );
     }
 
     public function testSecondEventOnSamePageSharesSessionAndSpendsOneShotFlags(): void {
@@ -436,14 +563,31 @@ class TrackerClientTest extends TestCase {
         $tracker->trackAction( 'signup', 'forms', 'footer', 1 );
         $second = $this->transport->lastParams();
 
-        $this->assertSame( 'track.action', $second['owa_event_type'] );
-        $this->assertSame( 'signup', $second['owa_action_name'] );
-        $this->assertSame( $first['owa_session_id'], $second['owa_session_id'] );
-        $this->assertSame( $first['owa_visitor_id'], $second['owa_visitor_id'] );
-        $this->assertArrayNotHasKey( 'owa_is_new_session_start', $second );
-        $this->assertArrayNotHasKey( 'owa_is_new_visitor_created', $second );
-        // page state rides every event of the page, as in the JS tracker
-        $this->assertSame( 'true', $second['owa_is_new_session'] );
+        $this->assertSame( 'track.action', $second['event_type'] );
+        $this->assertSame( 'signup', $second['action_name'] );
+        $this->assertSame( 'forms', $second['action_group'] );
+        $this->assertSame( 'footer', $second['action_label'] );
+        $this->assertSame( '1', $second['numeric_value'] );
+        $this->assertSame( $first['session_id'], $second['session_id'] );
+        $this->assertSame( $first['visitor_id'], $second['visitor_id'] );
+        $this->assertSame( '1', $first['event_seq'] );
+        $this->assertSame( '2', $second['event_seq'] );
+        $this->assertArrayNotHasKey( 'is_new_session_start', $second );
+        $this->assertArrayNotHasKey( 'is_new_visitor_created', $second );
+        $this->assertSame( 2, $this->cookieValue( 'owa_s_' . self::SITE )['seq'] );
+    }
+
+    public function testActionSendsOnlyWhatWasGiven(): void {
+
+        $this->tracker()->trackAction( 'signup' );
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'signup', $p['action_name'] );
+
+        foreach ( [ 'action_group', 'action_label', 'numeric_value' ] as $gone ) {
+
+            $this->assertArrayNotHasKey( $gone, $p, $gone );
+        }
     }
 
     public function testEventPropertyBeatsGlobalBeatsState(): void {
@@ -451,6 +595,12 @@ class TrackerClientTest extends TestCase {
         $tracker = $this->tracker();
         $tracker->setProperty( 'page_url', 'https://www.example.com/global' );
         $tracker->setProperty( 'session_id', 'from-global' );
+        $tracker->trackPageView();
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'https://www.example.com/global', $p['page_location'], 'page_url is the 1.x name' );
+        $this->assertSame( 'from-global', $p['session_id'] );
 
         $event = new TrackingEvent();
         $event->set( 'page_url', 'https://www.example.com/event' );
@@ -458,39 +608,164 @@ class TrackerClientTest extends TestCase {
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'https://www.example.com/event', $p['owa_page_url'] );
-        $this->assertSame( 'from-global', $p['owa_session_id'] );
+        $this->assertSame( 'https://www.example.com/event', $p['page_location'] );
+        $this->assertArrayNotHasKey( 'page_url', $p );
     }
 
-    public function testCustomVariableScopes(): void {
+    public function testCustomProperties(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertTrue( $tracker->setEventProperty( 'section', 'shop' ) );
+        $this->assertTrue( $tracker->setEventProperty( 'stock', 12 ) );
+        $this->assertTrue( $tracker->setUserProperty( 'plan', 'pro' ) );
+        $this->assertTrue( $tracker->setUserProperty( 'ltv', 99.5 ) );
+        $this->assertFalse( $tracker->setEventProperty( '1st', 'x' ) );
+        $this->assertFalse( $tracker->setUserProperty( 'has-dash', 'x' ) );
+        $this->assertFalse( $tracker->setEventProperty( str_repeat( 'k', 41 ), 'x' ) );
+        $tracker->trackPageView();
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'shop', $p['eps_section'] );
+        $this->assertSame( '12', $p['epn_stock'] );
+        $this->assertSame( 'pro', $p['vps_plan'] );
+        $this->assertSame( '99.5', $p['vpn_ltv'] );
+        $this->assertSame( [], preg_grep( '/1st|has-dash|kkkk/', array_keys( $p ) ) );
+        $this->assertArrayNotHasKey( 'plan', $this->cookieValue( 'owa_v' ), 'user properties are not stored in a cookie' );
+    }
+
+    public function testCustomVariablesBecomeCustomProperties(): void {
 
         $tracker = $this->tracker();
         $tracker->setCustomVar( 1, 'section', 'shop' );
         $tracker->setCustomVar( 2, 'plan', 'pro', 'session' );
         $tracker->setCustomVar( 3, 'cohort', 'b', 'visitor' );
-        $tracker->setCustomVar( 4, str_repeat( 'k', 40 ), str_repeat( 'v', 30 ) );
         $tracker->trackPageView();
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'section=shop', $p['owa_cv1'] );
-        $this->assertSame( 'plan=pro', $p['owa_cv2'] );
-        $this->assertSame( 'cohort=b', $p['owa_cv3'] );
-        $this->assertArrayNotHasKey( 'owa_cv4', $p, 'over 65 characters is dropped' );
-
-        $this->assertSame( 'plan=pro', $this->cookieValue( 'owa_s_' . self::SITE )['cv2'] );
-        $this->assertSame( 'cohort=b', $this->cookieValue( 'owa_v' )['cv3'] );
-        $this->assertArrayNotHasKey( 'cv1', $this->cookieValue( 'owa_v' ) );
+        $this->assertSame( 'shop', $p['eps_section'] );
+        $this->assertSame( 'pro', $p['eps_plan'], 'OWA keeps no session-scoped custom values' );
+        $this->assertSame( 'b', $p['vps_cohort'] );
+        $this->assertSame( [], preg_grep( '/^cv\d/', array_keys( $p ) ) );
     }
 
-    public function testUserNameIsStoredOnVisitor(): void {
+    public function testTrackCustomEvent(): void {
 
         $tracker = $this->tracker();
-        $tracker->setUserName( 'member-17' );
+
+        $this->assertTrue( $tracker->trackCustomEvent( 'video_play', [ 'title' => 'Intro', 'seconds' => 42, 'eps_ready' => 'no' ] ) );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'video_play', $p['event_type'] );
+        $this->assertSame( 'Intro', $p['eps_title'] );
+        $this->assertSame( '42', $p['epn_seconds'] );
+        $this->assertSame( 'no', $p['eps_eps_ready'], 'names are always prefixed' );
+        $this->assertSame( '1', $p['event_seq'] );
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: array<string, mixed>, 2: string}>
+     */
+    public static function refusedCustomEvents(): array {
+
+        return [
+            'reserved'          => [ 'purchase', [], 'Event name purchase refused: OWA reserves it.' ],
+            'reserved any case' => [ 'Page_View', [], 'Event name Page_View refused: OWA reserves it.' ],
+            'owa_ prefix'       => [ 'owa_thing', [], 'Event name owa_thing refused: OWA reserves it.' ],
+            'dotted 1.x name'   => [ 'base.feed_request', [], 'Event name base.feed_request refused: it must start with a letter and contain only letters, digits and underscores (max 40).' ],
+            'bad property'      => [ 'video_play', [ 'a b' => 1 ], 'Property name a b refused: it must start with a letter and contain only letters, digits and underscores (max 40).' ],
+        ];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider( 'refusedCustomEvents' )]
+    public function testRefusedCustomEventIsNotSent( string $name, array $properties, string $error ): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertFalse( $tracker->trackCustomEvent( $name, $properties ) );
+        $this->assertSame( [ $error ], $tracker->getLastErrors() );
+        $this->assertSame( [], $this->transport->requests );
+    }
+
+    public function testSyndicationFeedIsACustomEvent(): void {
+
+        $this->assertTrue( $this->tracker()->trackSyndicationFeed( 'atom', 'sub-1' ) );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'feed_request', $p['event_type'] );
+        $this->assertSame( 'atom', $p['eps_feed_format'] );
+        $this->assertSame( 'sub-1', $p['eps_feed_subscription_id'] );
+    }
+
+    public function testUserIdIsKeptOnTheVisitorUntilCleared(): void {
+
+        $tracker = $this->tracker();
+        $tracker->setUserId( ' member-17 ' );
         $tracker->trackPageView();
 
-        $this->assertSame( 'member-17', $this->transport->lastParams()['owa_user_name'] );
-        $this->assertSame( 'member-17', $this->cookieValue( 'owa_v' )['user_name'] );
+        $this->assertSame( 'member-17', $this->transport->lastParams()['user_id'] );
+        $this->assertSame( 'member-17', $this->cookieValue( 'owa_v' )['user_id'] );
+
+        $tracker->setUserId( '' );
+        $tracker->trackAction( 'sign_out' );
+
+        $this->assertArrayNotHasKey( 'user_id', $this->transport->lastParams() );
+        $this->assertArrayNotHasKey( 'user_id', $this->cookieValue( 'owa_v' ) );
+    }
+
+    public function testUserNameAndEmailAreUserProperties(): void {
+
+        $tracker = $this->tracker();
+        $tracker->setUserName( 'Member 17' );
+        $tracker->setUserEmail( 'm17@example.com' );
+        $tracker->trackPageView();
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'Member 17', $p['vps_user_name'] );
+        $this->assertSame( 'm17@example.com', $p['vps_user_email'] );
+        $this->assertArrayNotHasKey( 'user_name', $this->cookieValue( 'owa_v' ) );
+    }
+
+    public function testContentGroupCurrencyAndConsent(): void {
+
+        $tracker = $this->tracker();
+        $tracker->setPageType( 'article' );
+        $tracker->setCurrency( ' eur ' );
+        $tracker->setConsentState( 'Granted' );
+        $tracker->trackPageView();
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'article', $p['content_group'] );
+        $this->assertSame( 'EUR', $p['currency'] );
+        $this->assertSame( 'granted', $p['consent_state'] );
+
+        $tracker->setContentGroup( 'product' );
+        $tracker->setConsentState( 'maybe' );
+        $tracker->trackAction( 'view_item' );
+
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( 'product', $p['content_group'] );
+        $this->assertSame( 'granted', $p['consent_state'], 'an unknown state is ignored' );
+    }
+
+    public function testVisitorAndSessionIdsAreReadableAfterTracking(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertNull( $tracker->getVisitorId() );
+
+        $tracker->trackPageView();
+        $p = $this->transport->lastParams();
+
+        $this->assertSame( $p['visitor_id'], $tracker->getVisitorId() );
+        $this->assertSame( $p['session_id'], $tracker->getSessionId() );
     }
 
     public function testCookiesAreSecureOnHttps(): void {
@@ -507,6 +782,7 @@ class TrackerClientTest extends TestCase {
 
         $this->assertTrue( $this->tracker()->trackPageView() );
         $this->assertSame( TrackerClient::USER_AGENT, $this->transport->last()['headers']['User-Agent'] );
+        $this->assertArrayNotHasKey( 'Referer', $this->transport->last()['headers'] );
     }
 
     /**

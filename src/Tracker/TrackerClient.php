@@ -15,11 +15,11 @@ use OwaSdk\sdk as sdk;
 /**
  * Tracker Class
  *
- * Server-side counterpart of the OWA 1.14 JavaScript tracker
- * (modules/Base/src/tracker/Tracker.js). It derives the same visitor,
- * session and attribution state from the same cookies and sends the same
- * properties to log.php, so a visitor tracked from both PHP and JS keeps one
- * visitor id and one session.
+ * Server-side counterpart of the OWA 2.x JavaScript tracker
+ * (modules/Base/src/tracker/Tracker.js). It derives the same visitor and
+ * session state from the same cookies and sends the properties of the
+ * tracker's beacon format 2 to log.php, so a visitor tracked from both PHP
+ * and JS keeps one visitor id and one session.
  *
  * @author      Peter Adams <peter@openwebanalytics.com>
  * @license     http://www.gnu.org/copyleft/gpl.html GPL v2.0
@@ -34,15 +34,39 @@ class TrackerClient extends OwaClient {
     const GET_CHARACTER_LIMIT = 2000;
 
     /**
-     * Campaign keys (logical name => key in the owa_c attribution history).
+     * The JS tracker's BEACON_FORMAT_VERSION: OWA decodes a beacon of this
+     * version once, as PHP has already decoded it.
      */
-    const CAMPAIGN_KEYS = [
-        'medium'        => 'md',
-        'campaign'      => 'cn',
-        'source'        => 'sr',
-        'search_terms'  => 'tr',
-        'ad'            => 'ad',
-        'ad_type'       => 'at',
+    const BEACON_VERSION = 2;
+
+    /**
+     * Custom event and property names, as OWA admits them.
+     */
+    const NAME_PATTERN = '/^[A-Za-z][A-Za-z0-9_]{0,39}$/';
+
+    /**
+     * Event names OWA keeps for its own events; trackCustomEvent() refuses them.
+     */
+    const RESERVED_EVENT_NAMES = [
+        'page_view', 'click', 'purchase', 'refund',
+        'user_engagement', 'scroll', 'file_download',
+        'form_start', 'form_submit', 'view_search_results',
+        'exception', 'session_start', 'first_visit',
+    ];
+
+    /**
+     * Request headers forwarded from the visitor's browser, beside User-Agent,
+     * X-Forwarded-For and Accept-Language. OWA's strict spam detection reads
+     * them; without them it scores a modern browser's hit as automated.
+     */
+    const FORWARDED_BROWSER_HEADERS = [
+        'Sec-Fetch-Site'      => 'HTTP_SEC_FETCH_SITE',
+        'Sec-Fetch-Mode'      => 'HTTP_SEC_FETCH_MODE',
+        'Sec-Fetch-Dest'      => 'HTTP_SEC_FETCH_DEST',
+        'Sec-CH-UA'           => 'HTTP_SEC_CH_UA',
+        'Sec-CH-UA-Mobile'    => 'HTTP_SEC_CH_UA_MOBILE',
+        'Sec-CH-UA-Platform'  => 'HTTP_SEC_CH_UA_PLATFORM',
+        'Accept-Encoding'     => 'HTTP_ACCEPT_ENCODING',
     ];
 
     public State $state;
@@ -59,13 +83,11 @@ class TrackerClient extends OwaClient {
     public string $site_id = '';
 
     /**
-     * Page-scoped state: the JS tracker's 'd' store. Never persisted.
+     * Page-scoped values: the JS tracker's 'd' store. Never persisted.
      *
      * @var array<string, mixed>
      */
     private array $page_state = [];
-
-    private bool $isNewSessionFlag = false;
 
     private bool $pendingSessionStart = false;
 
@@ -83,26 +105,15 @@ class TrackerClient extends OwaClient {
         $defaults = [
 
             'instance_url'                      => '',
-            'campaign_params'                   => [
-                'campaign'      => 'owa_campaign',
-                'medium'        => 'owa_medium',
-                'source'        => 'owa_source',
-                'search_terms'  => 'owa_search_terms',
-                'ad'            => 'owa_ad',
-                'ad_type'       => 'owa_ad_type' ],
-            'trafficAttributionMode'            => 'direct',
-            // lifetime of the owa_c attribution history, in days
-            'campaignAttributionWindow'         => 60,
             // inactivity, in seconds, after which the next request starts a new session
             'session_length'                    => 1800,
-            'maxCustomVars'                     => 5,
-            'max_prior_campaigns'               => 5,
+            // prefix of the tracker's cookie names
             'ns'                                => 'owa_',
             'cookie_domain'                     => '',
             // false makes every cookie a session cookie
             'cookie_persistence'                => true,
             'hash_cookies_to_domain'            => true,
-            // the JS tracker does not run for a browser sending DNT: 1
+            // the JS tracker does not run for a browser sending DNT: 1 or Sec-GPC: 1
             'respect_do_not_track'              => true,
             // for tests: raw cookies by name, and a fn( $name, $value, $options ) cookie writer
             'cookies'                           => null,
@@ -126,13 +137,12 @@ class TrackerClient extends OwaClient {
         $this->setSetting( 'cookie_domain', $this->state->getSetting( 'cookie_domain' ) );
 
         $this->state->registerStore( 'v', 364 );
-        $this->state->registerStore( 'c', (int) $this->getSetting( 'campaignAttributionWindow' ) );
         // legacy stores, read only to migrate them
         $this->state->registerStore( 's', 364 );
         $this->state->registerStore( 'b', null );
 
         $this->pageview_event = $this->makeEvent();
-        $this->pageview_event->setEventType( 'base.page_request' );
+        $this->pageview_event->setEventType( 'page_view' );
     }
 
     /**
@@ -170,24 +180,182 @@ class TrackerClient extends OwaClient {
         $this->page_state['page_title'] = $value;
     }
 
-    public function setPageType( string $value ): void {
+    /**
+     * The page's content group, such as `article` or `product`: the
+     * dimension OWA's Page Types report groups by.
+     */
+    public function setContentGroup( string $value ): void {
 
-        $this->page_state['page_type'] = $value;
+        $this->page_state['content_group'] = trim( $value );
     }
 
+    /**
+     * @deprecated Use setContentGroup().
+     */
+    public function setPageType( string $value ): void {
+
+        $this->setContentGroup( $value );
+    }
+
+    /**
+     * A property sent with every event, under the name given. OWA drops a
+     * name it does not register; for your own values use setEventProperty().
+     */
     public function setProperty( string $name, mixed $value ): void {
 
-        $this->setGlobalEventProperty( $name, $value );
+        // the 1.x name, as the JS tracker renames it
+        $this->setGlobalEventProperty( $name === 'page_url' ? 'page_location' : $name, $value );
+    }
+
+    /**
+     * A custom event property, sent with every event this tracker sends:
+     * eps_<name>, or epn_<name> for a number.
+     *
+     * @return bool false when the name is refused: it must start with a
+     *              letter and hold only letters, digits and underscores, at
+     *              most 40 characters
+     */
+    public function setEventProperty( string $name, string|int|float $value ): bool {
+
+        $key = self::customPropertyKey( 'ep', $name, $value );
+
+        if ( $key === null ) {
+
+            return false;
+        }
+
+        $this->setGlobalEventProperty( $key, is_string( $value ) ? $value : $value + 0 );
+
+        return true;
+    }
+
+    /**
+     * A custom user property, sent with every event this tracker sends and
+     * recorded by OWA against the visitor: vps_<name>, or vpn_<name> for a
+     * number.
+     *
+     * @return bool false when the name is refused (see setEventProperty())
+     */
+    public function setUserProperty( string $name, string|int|float $value ): bool {
+
+        $key = self::customPropertyKey( 'vp', $name, $value );
+
+        if ( $key === null ) {
+
+            return false;
+        }
+
+        $this->setGlobalEventProperty( $key, is_string( $value ) ? $value : $value + 0 );
+
+        return true;
+    }
+
+    /**
+     * Wire name of a custom property: <prefix>s_<name> for a string,
+     * <prefix>n_<name> for a number. Null for a refused name.
+     */
+    private static function customPropertyKey( string $prefix, string $name, mixed $value ): ?string {
+
+        if ( ! preg_match( self::NAME_PATTERN, $name ) ) {
+
+            sdk::debug( 'Property name %s refused: it must start with a letter and contain only letters, digits and underscores (max 40).', $name );
+            return null;
+        }
+
+        $numeric = is_int( $value ) || ( is_float( $value ) && is_finite( $value ) );
+
+        return $prefix . ( $numeric ? 'n_' : 's_' ) . $name;
+    }
+
+    /**
+     * @deprecated Use setEventProperty() or setUserProperty().
+     *
+     * The slot is ignored. A `visitor` scope sets a user property; any other
+     * scope an event property. OWA keeps no session-scoped custom values.
+     */
+    public function setCustomVar( int $slot, string $name, string $value, string $scope = 'page' ): void {
+
+        if ( $scope === 'visitor' ) {
+
+            $this->setUserProperty( $name, $value );
+
+        } else {
+
+            $this->setEventProperty( $name, $value );
+        }
+    }
+
+    /**
+     * Your own id for a signed-in person, sent as user_id. Kept in the visitor
+     * cookie, shared with the JS tracker. An empty value clears it: call it
+     * that way on sign-out.
+     */
+    public function setUserId( string $value ): void {
+
+        $value = trim( $value );
+
+        if ( $value === '' ) {
+
+            $this->state->clear( 'v', 'user_id' );
+            $this->deleteGlobalEventProperty( 'user_id' );
+
+            return;
+        }
+
+        $this->state->set( 'v', 'user_id', $value );
+    }
+
+    /**
+     * The person's display name, sent with this page's events as the user
+     * property user_name. Not stored in a cookie.
+     */
+    public function setUserName( string $value ): void {
+
+        $this->page_state['vps_user_name'] = trim( $value );
+    }
+
+    /**
+     * @deprecated Use setUserProperty( 'user_email', $value ).
+     */
+    public function setUserEmail( string $value ): void {
+
+        $this->setUserProperty( 'user_email', $value );
+    }
+
+    /**
+     * ISO 4217 code of the amounts this tracker sends, such as EUR.
+     */
+    public function setCurrency( string $value ): void {
+
+        $this->setGlobalEventProperty( 'currency', strtoupper( trim( $value ) ) );
+    }
+
+    /**
+     * The visitor's consent: `granted` or `denied`. Other values are ignored.
+     */
+    public function setConsentState( string $value ): void {
+
+        $value = strtolower( trim( $value ) );
+
+        if ( ! in_array( $value, [ 'granted', 'denied' ], true ) ) {
+
+            sdk::debug( 'Ignoring consent state "%s": expected granted or denied.', $value );
+            return;
+        }
+
+        $this->setGlobalEventProperty( 'consent_state', $value );
     }
 
     /**
      * The visitor's IP address, forwarded to OWA in X-Forwarded-For.
      *
-     * OWA ignores an ip_address event property and reads the address from the
-     * request headers. Without this the SDK forwards the incoming
-     * X-Forwarded-For chain plus REMOTE_ADDR, and OWA takes the leftmost
-     * public address, as it would for the JS tracker. Set it when your own
-     * proxy setup tells you the real address.
+     * OWA reads the address from the request headers, never from an event
+     * property. Without this the SDK forwards the incoming X-Forwarded-For
+     * chain plus REMOTE_ADDR. OWA takes the rightmost address in that chain
+     * that is neither private nor one of its trusted proxies
+     * (OWA_TRUSTED_PROXIES), so this server, and any proxy or CDN in front of
+     * it, must be listed there. Set it when your own proxy setup tells you
+     * the real address.
      */
     public function setIpAddress( string $ip ): void {
 
@@ -208,11 +376,6 @@ class TrackerClient extends OwaClient {
         $this->global_event_properties[ $name ] = $value;
     }
 
-    private function getGlobalEventProperty( string $name ): mixed {
-
-        return $this->global_event_properties[ $name ] ?? null;
-    }
-
     private function deleteGlobalEventProperty( string $name ): void {
 
         unset( $this->global_event_properties[ $name ] );
@@ -228,8 +391,8 @@ class TrackerClient extends OwaClient {
 
     /**
      * Registers the per-site session store and runs the JS tracker's
-     * migrations: legacy owa_s becomes owa_s_<siteId>, and owa_b's
-     * session-scoped custom variables are folded into it.
+     * migrations: legacy owa_s becomes owa_s_<siteId>, and owa_b is folded
+     * into it.
      */
     private function initSessionStore(): void {
 
@@ -256,24 +419,24 @@ class TrackerClient extends OwaClient {
 
     private function manageState( TrackingEvent $event ): void {
 
+        $now = $event->getTimestamp();
+
         if ( ! $this->stateInit ) {
 
             $this->initSessionStore();
-
-            $now = (int) ( $event->get( 'timestamp' ) ?: time() );
 
             $this->setVisitorId();
             $this->setFirstSessionTimestamp( $now );
             // the session decision is made against the previous request,
             // before the last-request time is advanced below
             $this->setSessionId( $now );
-            $this->setNumberPriorSessions();
-            $this->setTrafficAttribution( $event );
             $this->stateInit = true;
         }
 
         // advanced for every event, so the session timeout measures inactivity
-        $this->state->set( $this->sessionStore(), 'last_req', (int) ( $event->get( 'timestamp' ) ?: time() ) );
+        $this->state->set( $this->sessionStore(), 'last_req', $now );
+
+        $this->stampEventSequence( $event );
     }
 
     private function setVisitorId(): void {
@@ -295,9 +458,6 @@ class TrackerClient extends OwaClient {
         if ( ! $visitor_id ) {
 
             $visitor_id = TrackingEvent::generateRandomGuid();
-
-            // session state: this session is the visitor's first
-            $this->state->set( $this->sessionStore(), 'is_new_visitor', true );
             $this->pendingVisitorCreated = true;
             sdk::debug( 'Creating new visitor id' );
         }
@@ -321,72 +481,66 @@ class TrackerClient extends OwaClient {
             ?? $this->state->getPersisted( $s, 'last_req' )
             ?? $this->legacySessionValue( 'last_req' );
 
-        $is_new_session = $this->isNewSession( $now, (int) $previous_request );
-
-        if ( $is_new_session ) {
-
-            $prior_session_start = $this->state->getPersisted( $s, 'sts' );
-
-            if ( $prior_session_start ) {
-
-                $this->state->set( $s, 'psts', $prior_session_start );
-            }
-
-            $this->state->set( $s, 'sts', $now );
-
-            $prior_session_id = $this->state->getPersisted( $s, 'sid' ) ?: $this->legacySessionValue( 's' );
-
-            if ( $prior_session_id ) {
-
-                $this->state->set( $s, 'prior_session_id', (string) $prior_session_id );
-            }
-        }
+        // a new visitor starts a new session whatever the session store says
+        $is_new_session = $this->pendingVisitorCreated || $this->isNewSession( $now, (int) $previous_request );
 
         // a new session discards what the cookie holds; a continuing one merges it in
         $this->state->settle( $s, $is_new_session );
 
-        if ( $is_new_session ) {
+        $session_id = $is_new_session ? null : ( $this->state->get( $s, 'sid' ) ?: $this->legacySessionValue( 's' ) );
 
-            sdk::debug( 'This request is the start of a new session.' );
-            $session_id = TrackingEvent::generateRandomGuid();
-            $this->markNewSession();
+        if ( $session_id ) {
+
+            sdk::debug( 'This request is part of an active session.' );
 
         } else {
 
-            sdk::debug( 'This request is part of an active session.' );
-            $session_id = $this->state->get( $s, 'sid' ) ?: $this->legacySessionValue( 's' );
+            sdk::debug( 'This request is the start of a new session.' );
+            $session_id = TrackingEvent::generateRandomGuid();
+            $this->state->set( $s, 'sts', $now );
+            $this->pendingSessionStart = true;
+            $this->setNumberPriorSessions();
+        }
 
-            // fail-safe: an active session without an id
-            if ( ! $session_id ) {
+        if ( ! $this->state->get( $s, 'sts' ) ) {
 
-                $session_id = TrackingEvent::generateRandomGuid();
-                $this->markNewSession();
-
-                if ( ! $this->state->get( $s, 'sts' ) ) {
-
-                    $this->state->set( $s, 'sts', $now );
-                }
-            }
+            $this->state->set( $s, 'sts', $now );
         }
 
         $this->state->set( $s, 'sid', (string) $session_id );
-
-        // The previous request's time, sent as last_req. Captured once: on a
-        // later page of the same session it hydrates from the cookie.
-        if ( $this->state->get( $s, 'prior_last_req' ) === null ) {
-
-            $this->state->set( $s, 'prior_last_req', $previous_request ?? '' );
-        }
     }
 
-    private function markNewSession(): void {
+    /**
+     * The event's position in its session, counted from 1 in the session
+     * store and sent as event_seq. OWA orders a session's events by it.
+     */
+    private function stampEventSequence( TrackingEvent $event ): void {
 
-        $this->page_state['is_new_session'] = true;
-        $this->pendingSessionStart = true;
-        $this->isNewSessionFlag = true;
+        $s = $this->sessionStore();
+        $seq = $this->state->get( $s, 'seq' );
+        $seq = is_numeric( $seq ) ? (int) $seq + 1 : 1;
+
+        $this->state->set( $s, 'seq', $seq );
+        $event->set( 'event_seq', $seq );
+    }
+
+    /**
+     * The visitor id, once an event has been tracked. Store it with an order
+     * to send a delayed purchase for the visitor later.
+     */
+    public function getVisitorId(): ?string {
+
+        $vid = $this->state->get( 'v', 'vid' );
+
+        return $vid ? (string) $vid : null;
     }
 
     public function getSessionId(): ?string {
+
+        if ( ! $this->getSiteId() ) {
+
+            return null;
+        }
 
         $s = $this->sessionStore();
         $sid = $this->state->get( $s, 'sid' ) ?? $this->state->getPersisted( $s, 'sid' );
@@ -409,11 +563,6 @@ class TrackerClient extends OwaClient {
 
     private function setNumberPriorSessions(): void {
 
-        if ( ! $this->isNewSessionFlag ) {
-
-            return;
-        }
-
         $nps = $this->state->get( 'v', 'nps' );
 
         // "0" on the first session: a string, as the JS tracker stores it
@@ -423,24 +572,34 @@ class TrackerClient extends OwaClient {
     }
 
     /**
-     * Tracks Event with Full state and globals
+     * Whether the visitor's browser asks not to be tracked: DNT: 1 or Sec-GPC: 1.
+     */
+    public function sendsPrivacySignal(): bool {
+
+        return $this->getServerParam( 'HTTP_DNT' ) === '1' || $this->getServerParam( 'HTTP_SEC_GPC' ) === '1';
+    }
+
+    /**
+     * Tracks an event with the visitor's state and the global properties.
      *
-     * This function processes a tracking event by adding full state and global properties to it
-     * Typically used by syncronous events such as Pageviews
-     *
-     * @return bool true when OWA accepted the request
+     * @return bool true when OWA received the request
      */
     public function trackEvent( TrackingEvent $event ): bool {
 
+        $this->last_errors = [];
+
         if ( ! $this->getSiteId() ) {
 
-            sdk::debug( 'No site id set. Call setSiteId() before tracking.' );
+            $this->last_errors = [ 'No site id set. Call setSiteId() before tracking.' ];
+            sdk::debug( $this->last_errors[0] );
             return false;
         }
 
-        if ( $this->getSetting( 'respect_do_not_track' ) && $this->getServerParam( 'HTTP_DNT' ) === '1' ) {
+        if ( $this->getSetting( 'respect_do_not_track' ) && $this->sendsPrivacySignal() ) {
 
-            sdk::debug( 'Not tracking: the browser sent DNT: 1.' );
+            // as the JS tracker: no identifier is kept from an earlier visit
+            $this->state->eraseTrackerCookies();
+            sdk::debug( 'Not tracking: the browser sent DNT: 1 or Sec-GPC: 1.' );
             return false;
         }
 
@@ -461,18 +620,36 @@ class TrackerClient extends OwaClient {
     }
 
     /**
-     * Tracks Event without state or globals
+     * Tracks an event without the current request's state, for events sent
+     * after the visit: from a cron job, a queue or a payment webhook.
      *
-     * This function processes a raw tracking event without any state or globals added to it
-     * Typically used by asyncronous events such as Delayed commerce transactions or programaticly derived events.
-     * The current request's IP and user agent are not forwarded, since they are
-     * not the visitor's; use setIpAddress() / setUserAgent() to supply them.
+     * The event must carry the visitor_id and session_id it belongs to (see
+     * getVisitorId() and getSessionId()); OWA refuses an event without them.
+     * OWA dates an event by its arrival, so it is recorded at the time it is
+     * sent. The current request's IP and user agent are not forwarded, since
+     * they are not the visitor's; use setIpAddress() / setUserAgent() to
+     * supply them.
      *
-     * @return bool true when OWA accepted the request
+     * @return bool true when OWA received the request
      */
     public function trackStatelessEvent( TrackingEvent $event ): bool {
 
-        $event->set( 'site_id', $this->getSiteId() );
+        $this->last_errors = [];
+
+        if ( ! $event->get( 'site_id' ) ) {
+
+            $event->set( 'site_id', $this->getSiteId() );
+        }
+
+        foreach ( [ 'site_id', 'visitor_id', 'session_id' ] as $required ) {
+
+            if ( ! $event->get( $required ) ) {
+
+                $this->last_errors = [ "Not sent: the event has no {$required}." ];
+                sdk::debug( $this->last_errors[0] );
+                return false;
+            }
+        }
 
         // log event to server.
         return $this->logEvent( $event, false );
@@ -482,7 +659,7 @@ class TrackerClient extends OwaClient {
      * Add Global properties to Tracking Event
      *
      * Precedence: a property set on the event, then global properties, then
-     * page, state and custom variable properties.
+     * page and state properties.
      */
     public function setAllGlobalEventProperties( TrackingEvent $event ): TrackingEvent {
 
@@ -491,7 +668,9 @@ class TrackerClient extends OwaClient {
             $event->set( 'site_id', $this->getSiteId() );
         }
 
-        // one-event flags
+        self::renameLegacyPageUrl( $event );
+
+        // one-event flags: OWA raises session_start and first_visit from them
         if ( $this->pendingSessionStart ) {
 
             $this->pendingSessionStart = false;
@@ -513,7 +692,7 @@ class TrackerClient extends OwaClient {
         }
 
         $event->setNewProperties( $this->global_event_properties );
-        $event->setNewProperties( $this->collectPageProperties() + $this->collectStateProperties() + $this->collectCustomVars() );
+        $event->setNewProperties( $this->collectPageProperties() + $this->collectStateProperties() );
 
         return $event;
     }
@@ -533,13 +712,13 @@ class TrackerClient extends OwaClient {
     private function collectPageProperties(): array {
 
         $collected = [
-            'page_url'      => $this->getCurrentUrl(),
+            'page_location' => $this->getCurrentUrl(),
             'HTTP_REFERER'  => (string) $this->getServerParam( 'HTTP_REFERER' ),
         ];
 
         foreach ( $this->page_state as $k => $v ) {
 
-            if ( ! preg_match( '/^cv[0-9]+$/', $k ) ) {
+            if ( $v !== '' ) {
 
                 $collected[ $k ] = $v;
             }
@@ -565,14 +744,11 @@ class TrackerClient extends OwaClient {
 
         $map = [
             [ 'v', 'vid', 'visitor_id' ],
+            [ 'v', 'user_id', 'user_id' ],
             [ 'v', 'nps', 'nps' ],
             [ $s, 'sid', 'session_id' ],
-            [ $s, 'referer', 'session_referer' ],
-            [ $s, 'landing_url', 'landing_url' ],
-            [ $s, 'prior_session_id', 'prior_session_id' ],
-            [ $s, 'is_new_visitor', 'is_new_visitor' ],
-            [ $s, 'psts', 'psts' ],
             [ $s, 'sts', 'sts' ],
+            [ 'v', 'fsts', 'fsts' ],
         ];
 
         $collected = [];
@@ -587,58 +763,6 @@ class TrackerClient extends OwaClient {
             }
         }
 
-        // present as '' on a visitor's first request
-        $prior_last_req = $this->state->get( $s, 'prior_last_req' );
-
-        if ( $prior_last_req !== null ) {
-
-            $collected['last_req'] = $prior_last_req;
-        }
-
-        $attribs = $this->getCampaignState();
-
-        if ( $attribs ) {
-
-            $collected['attribs'] = json_encode( $attribs, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
-        }
-
-        $fsts = $this->state->get( 'v', 'fsts' );
-
-        if ( $fsts ) {
-
-            $collected['fsts'] = $fsts;
-        }
-
-        $user_name = $this->state->get( 'v', 'user_name' );
-
-        if ( $user_name ) {
-
-            $collected['user_name'] = $user_name;
-        }
-
-        return $collected;
-    }
-
-    /**
-     * Custom variables from every scope; the narrowest wins.
-     *
-     * @return array<string, string>
-     */
-    private function collectCustomVars(): array {
-
-        $collected = [];
-        $max = (int) $this->getSetting( 'maxCustomVars' );
-
-        for ( $slot = 1; $slot <= $max; $slot++ ) {
-
-            $value = $this->getCustomVar( $slot );
-
-            if ( $value ) {
-
-                $collected[ 'cv' . $slot ] = $value;
-            }
-        }
-
         return $collected;
     }
 
@@ -646,44 +770,110 @@ class TrackerClient extends OwaClient {
 
         if ( $event ) {
 
-            $event->setEventType( 'base.page_request' );
+            $event->setEventType( 'page_view' );
             $this->pageview_event = $event;
         }
 
         return $this->trackEvent( $this->pageview_event );
     }
 
-    public function trackSyndicationFeed( string $feed_format = 'rss', string $feed_subscription_id = '' ): bool {
+    /**
+     * A custom event. Properties are sent as custom event properties:
+     * eps_<name>, or epn_<name> for a number.
+     *
+     * @param array<string, string|int|float> $properties
+     * @return bool true when OWA received the request; false for a refused
+     *              name (see getLastErrors()) or a failed request
+     */
+    public function trackCustomEvent( string $event_name, array $properties = [] ): bool {
+
+        $this->last_errors = [];
+
+        if ( ! preg_match( self::NAME_PATTERN, $event_name ) ) {
+
+            $this->last_errors = [ "Event name {$event_name} refused: it must start with a letter and contain only letters, digits and underscores (max 40)." ];
+
+        } elseif ( in_array( strtolower( $event_name ), self::RESERVED_EVENT_NAMES, true ) || str_starts_with( strtolower( $event_name ), 'owa_' ) ) {
+
+            $this->last_errors = [ "Event name {$event_name} refused: OWA reserves it." ];
+        }
 
         $event = $this->makeEvent();
+        $event->setEventType( $event_name );
 
-        $event->setEventType( 'base.feed_request' );
-        $event->set( 'feed_format', $feed_format );
-        $event->set( 'feed_subscription_id', $feed_subscription_id );
+        foreach ( $properties as $name => $value ) {
 
-        // track
-        return $this->trackEvent( $event );
-    }
+            $key = self::customPropertyKey( 'ep', (string) $name, $value );
 
-    public function trackAction( string $action_name, string $action_group = '', string $action_label = '', int|float|string $numeric_value = 0 ): bool {
+            if ( $key === null ) {
 
-        $event = $this->makeEvent();
-        $event->setEventType( 'track.action' );
-        $event->set( 'action_group', $action_group );
-        $event->set( 'action_name', $action_name );
-        $event->set( 'action_label', $action_label );
-        $event->set( 'numeric_value', $numeric_value );
-        $event->set( 'site_id', $this->getSiteId() );
+                $this->last_errors[] = "Property name {$name} refused: it must start with a letter and contain only letters, digits and underscores (max 40).";
+                continue;
+            }
+
+            $event->set( $key, is_string( $value ) ? $value : $value + 0 );
+        }
+
+        if ( $this->last_errors ) {
+
+            sdk::debug( implode( ' ', $this->last_errors ) );
+            return false;
+        }
+
         return $this->trackEvent( $event );
     }
 
     /**
-     * Creates a ecommerce Transaction event
+     * A feed request: the custom event feed_request, with the properties
+     * feed_format and feed_subscription_id.
+     */
+    public function trackSyndicationFeed( string $feed_format = 'rss', string $feed_subscription_id = '' ): bool {
+
+        return $this->trackCustomEvent( 'feed_request', array_filter( [
+            'feed_format'           => $feed_format,
+            'feed_subscription_id'  => $feed_subscription_id,
+        ], fn( $v ) => $v !== '' ) );
+    }
+
+    /**
+     * An action, as OWA 1.x recorded it. OWA records it as a custom event
+     * named $action_name, with the properties group, label and value.
+     */
+    public function trackAction( string $action_name, string $action_group = '', string $action_label = '', int|float|null $numeric_value = null ): bool {
+
+        $event = $this->makeEvent();
+        $event->setEventType( 'track.action' );
+        $event->set( 'action_name', $action_name );
+
+        if ( $action_group !== '' ) {
+
+            $event->set( 'action_group', $action_group );
+        }
+
+        if ( $action_label !== '' ) {
+
+            $event->set( 'action_label', $action_label );
+        }
+
+        if ( $numeric_value !== null ) {
+
+            $event->set( 'numeric_value', $numeric_value );
+        }
+
+        return $this->trackEvent( $event );
+    }
+
+    /**
+     * Opens a purchase, sent by trackTransaction().
      *
-     * Creates a parent commerce.transaction event. $country, $state and $city
-     * are the billing address, sent as ct_country / ct_state / ct_city.
-     * Pass $session_id to attribute a delayed transaction to the session that
-     * placed the order; it is then tracked without the current request's state.
+     * $total includes tax and shipping. $country, $state and $city are
+     * accepted so existing calls still line up, and are not sent: OWA keeps
+     * no billing address.
+     *
+     * For a purchase sent after the visit (from a payment webhook, say), pass
+     * the $session_id and $visitor_id stored with the order; it is then sent
+     * without the current request's state, and recorded at the time it is
+     * sent.
      */
     public function addTransaction(
             string|int $order_id,
@@ -696,73 +886,84 @@ class TrackerClient extends OwaClient {
             string $state = '',
             string $city = '',
             string $page_url = '',
-            string|int $session_id = ''
+            string|int $session_id = '',
+            string|int $visitor_id = ''
         ): void {
 
         $this->commerce_event = $this->makeEvent();
-        $this->commerce_event->setEventType( 'ecommerce.transaction' );
-        $this->commerce_event->set( 'ct_order_id', $order_id );
+        $this->commerce_event->setEventType( 'purchase' );
+        $this->commerce_event->set( 'ct_order_id', (string) $order_id );
         $this->commerce_event->set( 'ct_order_source', $order_source );
-        $this->commerce_event->set( 'ct_total', $total );
-        $this->commerce_event->set( 'ct_tax', $tax );
-        $this->commerce_event->set( 'ct_shipping', $shipping );
+        $this->commerce_event->set( 'ct_total', self::amount( $total ) );
+        $this->commerce_event->set( 'ct_tax', self::amount( $tax ) );
+        $this->commerce_event->set( 'ct_shipping', self::amount( $shipping ) );
         $this->commerce_event->set( 'ct_gateway', $gateway );
         $this->commerce_event->set( 'ct_line_items', [] );
-        $this->commerce_event->set( 'ct_country', $country );
-        $this->commerce_event->set( 'ct_state', $state );
-        $this->commerce_event->set( 'ct_city', $city );
 
         if ( $page_url ) {
 
-            $this->commerce_event->set( 'page_url', $page_url );
+            $this->commerce_event->set( 'page_location', $page_url );
         }
 
-        if ( $session_id ) {
+        if ( $session_id !== '' || $visitor_id !== '' ) {
 
-            $this->commerce_event->set( 'original_session_id', $session_id );
+            $this->commerce_event->set( 'session_id', (string) $session_id );
+            $this->commerce_event->set( 'visitor_id', (string) $visitor_id );
         }
     }
 
     /**
-     * Adds a line item to a commerce transaction
+     * Adds an item to the purchase addTransaction() opened.
      *
-     * Creates and a commerce.line_item event and adds it to the parent transaction event
+     * @return bool false when no purchase is open, or the item has neither a
+     *              sku nor a product name
      */
-    public function addTransactionLineItem( string|int $order_id, string|int $sku = '', string $product_name = '', string $category = '', int|float|string $unit_price = 0, int|float|string $quantity = 0 ): void {
+    public function addTransactionLineItem( string|int $order_id, string|int $sku = '', string $product_name = '', string $category = '', int|float|string|null $unit_price = null, int|float|string|null $quantity = null ): bool {
 
-        if ( empty( $this->commerce_event ) ) {
+        if ( ! $this->commerce_event ) {
 
-            $this->addTransaction( 'none set' );
+            sdk::debug( 'addTransactionLineItem: no transaction is open; call addTransaction() first.' );
+            return false;
+        }
+
+        $item = self::purchaseItem( [
+            'item_id'       => $sku,
+            'item_name'     => $product_name,
+            'item_category' => $category,
+            'price'         => $unit_price,
+            'quantity'      => $quantity,
+        ] );
+
+        if ( ! $item ) {
+
+            sdk::debug( 'addTransactionLineItem: an item needs a sku or a product name; dropped.' );
+            return false;
         }
 
         $items = $this->commerce_event->get( 'ct_line_items' );
-        $items[] = [
-            'li_order_id'       => $order_id,
-            'li_sku'            => $sku,
-            'li_product_name'   => $product_name,
-            'li_category'       => $category,
-            'li_unit_price'     => $unit_price,
-            'li_quantity'       => $quantity,
-        ];
+        $items[] = $item;
         $this->commerce_event->set( 'ct_line_items', $items );
+
+        return true;
     }
 
     /**
-     * tracks a commerce events
-     *
-     * Tracks a parent transaction event by sending it to the event queue
+     * Sends the purchase addTransaction() opened.
      */
     public function trackTransaction(): bool {
 
-        if ( empty( $this->commerce_event ) ) {
+        $this->last_errors = [];
 
+        if ( ! $this->commerce_event ) {
+
+            $this->last_errors = [ 'No transaction is open; call addTransaction() first.' ];
             return false;
         }
 
         $event = $this->commerce_event;
         $this->commerce_event = null;
 
-        if ( $event->get( 'original_session_id' ) ) {
+        if ( $event->isSet( 'session_id' ) ) {
 
             return $this->trackStatelessEvent( $event );
         }
@@ -770,240 +971,163 @@ class TrackerClient extends OwaClient {
         return $this->trackEvent( $event );
     }
 
+    /**
+     * Records a purchase in one call, as the JS tracker's trackPurchase().
+     *
+     * Keys: transaction_id (required), value (revenue without tax and
+     * shipping), tax, shipping, currency, affiliation, coupon, and items: a
+     * list of item_id, item_name, item_category, item_brand, item_variant,
+     * coupon, price, quantity, discount. An item with neither item_id nor
+     * item_name is dropped.
+     *
+     * With visitor_id and session_id, the purchase is sent after the visit,
+     * as trackStatelessEvent() describes.
+     *
+     * @param array<string, mixed> $purchase
+     */
+    public function trackPurchase( array $purchase ): bool {
+
+        return $this->trackOrderEvent( 'purchase', $purchase );
+    }
+
+    /**
+     * Records a refund of an earlier purchase. Keys as trackPurchase(): the
+     * transaction_id of the purchase, the value refunded, and the items
+     * refunded; without items the whole purchase is refunded.
+     *
+     * @param array<string, mixed> $refund
+     */
+    public function trackRefund( array $refund ): bool {
+
+        return $this->trackOrderEvent( 'refund', $refund );
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     */
+    private function trackOrderEvent( string $type, array $order ): bool {
+
+        $this->last_errors = [];
+
+        $id = trim( (string) ( $order['transaction_id'] ?? '' ) );
+
+        if ( $id === '' ) {
+
+            $this->last_errors = [ "Not sent: a {$type} needs a transaction_id." ];
+            return false;
+        }
+
+        $event = $this->makeEvent();
+        $event->setEventType( $type );
+        $event->set( 'ct_order_id', $id );
+
+        foreach ( [ 'value' => 'ct_value', 'tax' => 'ct_tax', 'shipping' => 'ct_shipping' ] as $key => $name ) {
+
+            $amount = self::amount( $order[ $key ] ?? null );
+
+            if ( $amount !== null ) {
+
+                $event->set( $name, $amount );
+            }
+        }
+
+        if ( ! empty( $order['currency'] ) ) {
+
+            $event->set( 'currency', strtoupper( trim( (string) $order['currency'] ) ) );
+        }
+
+        if ( $type === 'purchase' && ! empty( $order['affiliation'] ) ) {
+
+            $event->set( 'ct_order_source', (string) $order['affiliation'] );
+        }
+
+        if ( $type === 'purchase' && ! empty( $order['coupon'] ) ) {
+
+            $event->set( 'coupon', (string) $order['coupon'] );
+        }
+
+        $items = [];
+
+        foreach ( is_array( $order['items'] ?? null ) ? $order['items'] : [] as $item ) {
+
+            $item = is_array( $item ) ? self::purchaseItem( $item ) : null;
+
+            if ( $item ) {
+
+                $items[] = $item;
+            }
+        }
+
+        if ( $items || $type === 'purchase' ) {
+
+            $event->set( 'ct_line_items', $items );
+        }
+
+        if ( isset( $order['session_id'] ) || isset( $order['visitor_id'] ) ) {
+
+            $event->set( 'session_id', (string) ( $order['session_id'] ?? '' ) );
+            $event->set( 'visitor_id', (string) ( $order['visitor_id'] ?? '' ) );
+
+            return $this->trackStatelessEvent( $event );
+        }
+
+        return $this->trackEvent( $event );
+    }
+
+    /**
+     * One item as OWA stores it: the known fields only, numbers as numbers.
+     * Null for an item naming neither an id nor a name.
+     *
+     * @param array<string, mixed> $item
+     * @return array<string, string|int|float>|null
+     */
+    private static function purchaseItem( array $item ): ?array {
+
+        $out = [];
+
+        foreach ( [ 'item_id', 'item_name', 'item_category', 'item_brand', 'item_variant', 'coupon' ] as $key ) {
+
+            if ( isset( $item[ $key ] ) && is_scalar( $item[ $key ] ) && (string) $item[ $key ] !== '' ) {
+
+                $out[ $key ] = (string) $item[ $key ];
+            }
+        }
+
+        foreach ( [ 'price', 'quantity', 'discount' ] as $key ) {
+
+            $n = self::amount( $item[ $key ] ?? null );
+
+            if ( $n !== null ) {
+
+                $out[ $key ] = $n;
+            }
+        }
+
+        return isset( $out['item_id'] ) || isset( $out['item_name'] ) ? $out : null;
+    }
+
+    /**
+     * A finite number, or null. A numeric string is kept as written, so its
+     * digits are not reformatted.
+     */
+    private static function amount( mixed $value ): int|float|string|null {
+
+        if ( is_int( $value ) || ( is_float( $value ) && is_finite( $value ) ) ) {
+
+            return $value;
+        }
+
+        if ( is_string( $value ) && is_numeric( trim( $value ) ) && is_finite( (float) $value ) ) {
+
+            return trim( $value );
+        }
+
+        return null;
+    }
+
     public function createSiteId( string $value ): string {
 
         return md5( $value );
-    }
-
-    private function setCampaignKey( string $name, string $key ): void {
-
-        $campaign_params = $this->getSetting( 'campaign_params' );
-        $campaign_params[ $name ] = $key;
-        $this->setSetting( 'campaign_params', $campaign_params );
-    }
-
-    public function setCampaignNameKey( string $key ): void {
-
-        $this->setCampaignKey( 'campaign', $key );
-    }
-
-    public function setCampaignMediumKey( string $key ): void {
-
-        $this->setCampaignKey( 'medium', $key );
-    }
-
-    public function setCampaignSourceKey( string $key ): void {
-
-        $this->setCampaignKey( 'source', $key );
-    }
-
-    public function setCampaignSearchTermsKey( string $key ): void {
-
-        $this->setCampaignKey( 'search_terms', $key );
-    }
-
-    public function setCampaignAdKey( string $key ): void {
-
-        $this->setCampaignKey( 'ad', $key );
-    }
-
-    public function setCampaignAdTypeKey( string $key ): void {
-
-        $this->setCampaignKey( 'ad_type', $key );
-    }
-
-    /**
-     * Stored on the visitor, so later requests carry it too.
-     */
-    public function setUserName( string $value ): void {
-
-        $this->state->set( 'v', 'user_name', $value );
-    }
-
-    public function setUserEmail( string $value ): void {
-
-        $this->setGlobalEventProperty( 'user_email', $value );
-    }
-
-    /**
-     * Campaign parameters on the event or the page URL, under their
-     * attribution-history keys (md, cn, sr, tr, ad, at).
-     *
-     * @return array<string, string>
-     */
-    public function getCampaignProperties( TrackingEvent $event ): array {
-
-        $campaign_params = $this->getSetting( 'campaign_params' );
-        $query = $this->getPageQueryParams();
-        $campaign_properties = [];
-
-        foreach ( self::CAMPAIGN_KEYS as $name => $short ) {
-
-            if ( empty( $campaign_params[ $name ] ) ) {
-
-                continue;
-            }
-
-            $param = strtolower( $campaign_params[ $name ] );
-
-            //look for property on the event
-            $property = $event->get( $param );
-
-            // then on the page URL
-            if ( ! $property && isset( $query[ $param ] ) && is_string( $query[ $param ] ) ) {
-
-                $property = $query[ $param ];
-            }
-
-            if ( $property !== false && $property !== '' ) {
-
-                $campaign_properties[ $short ] = (string) $property;
-            }
-        }
-
-        // backfill values for incomplete param combos
-        if ( isset( $campaign_properties['at'] ) && ! isset( $campaign_properties['ad'] ) ) {
-
-            $campaign_properties['ad'] = '(not set)';
-        }
-
-        if ( isset( $campaign_properties['ad'] ) && ! isset( $campaign_properties['at'] ) ) {
-
-            $campaign_properties['at'] = '(not set)';
-        }
-
-        return $campaign_properties;
-    }
-
-    /**
-     * Query parameters of the page being tracked, keys lower-cased as the
-     * JS tracker's parseUrlParams() does.
-     *
-     * @return array<string, mixed>
-     */
-    private function getPageQueryParams(): array {
-
-        $url = $this->getGlobalEventProperty( 'page_url' ) ?: $this->getCurrentUrl();
-        $query = parse_url( (string) $url, PHP_URL_QUERY );
-
-        if ( ! $query ) {
-
-            return [];
-        }
-
-        parse_str( $query, $params );
-
-        return array_change_key_case( $params, CASE_LOWER );
-    }
-
-    /**
-     * @param array<string, string> $campaign_properties
-     */
-    private function directAttributionModel( array $campaign_properties ): void {
-
-        if ( ! $campaign_properties ) {
-
-            return;
-        }
-
-        $campaign_state = $this->getCampaignState();
-        $campaign_state[] = $campaign_properties;
-
-        // drop the oldest touches to make room
-        while ( count( $campaign_state ) > (int) $this->getSetting( 'max_prior_campaigns' ) ) {
-
-            array_shift( $campaign_state );
-        }
-
-        $this->setCampaignCookie( $campaign_state );
-    }
-
-    /**
-     * @param array<string, string> $campaign_properties
-     */
-    private function originalAttributionModel( array $campaign_properties ): void {
-
-        // the original touch was recorded previously; keep it
-        if ( $this->getCampaignState() || ! $campaign_properties ) {
-
-            return;
-        }
-
-        $this->setCampaignCookie( [ $campaign_properties ] );
-    }
-
-    /**
-     * Prior campaign touches from the owa_c cookie.
-     *
-     * Touches written by SDK 1.0.x used long key names and a timestamp; they
-     * are read under the current keys.
-     *
-     * @return list<array<string, mixed>>
-     */
-    public function getCampaignState(): array {
-
-        $campaign_state = $this->state->get( 'c', 'attribs' );
-
-        if ( ! is_array( $campaign_state ) ) {
-
-            return [];
-        }
-
-        $touches = [];
-
-        foreach ( $campaign_state as $touch ) {
-
-            if ( ! is_array( $touch ) ) {
-
-                continue;
-            }
-
-            $normalized = [];
-
-            foreach ( $touch as $k => $v ) {
-
-                if ( $k === 'ts' ) {
-
-                    continue;
-                }
-
-                $normalized[ self::CAMPAIGN_KEYS[ $k ] ?? $k ] = $v;
-            }
-
-            $touches[] = $normalized;
-        }
-
-        return $touches;
-    }
-
-    private function setTrafficAttribution( TrackingEvent $event ): void {
-
-        $campaign_properties = $this->getCampaignProperties( $event );
-
-        // choose attribution model.
-        if ( $this->getSetting( 'trafficAttributionMode' ) === 'original' ) {
-
-            $this->originalAttributionModel( $campaign_properties );
-
-        } else {
-
-            $this->directAttributionModel( $campaign_properties );
-        }
-
-        // the server parses campaign tags out of the landing URL
-        if ( $this->isNewSessionFlag ) {
-
-            $this->state->set( $this->sessionStore(), 'referer', (string) $this->getServerParam( 'HTTP_REFERER' ) );
-            $this->state->set( $this->sessionStore(), 'landing_url', $this->getGlobalEventProperty( 'page_url' ) ?: $this->getCurrentUrl() );
-        }
-    }
-
-    /**
-     * @param list<array<string, mixed>> $values
-     */
-    public function setCampaignCookie( array $values ): void {
-
-        $this->state->set( 'c', 'attribs', $values );
     }
 
     // sets cookies domain
@@ -1015,108 +1139,6 @@ class TrackerClient extends OwaClient {
             $this->setSetting( 'cookie_domain', $domain );
             $this->state->setSetting( 'cookie_domain', $domain );
         }
-    }
-
-    /**
-     * Set a custom variable
-     *
-     * @param    int    $slot   the identifying number for the custom variable. 1-5.
-     * @param    string $name   the key of the custom variable.
-     * @param    string $value  the value of the varible
-     * @param    string $scope  page (the default), session, or visitor
-     */
-    public function setCustomVar( int $slot, string $name, string $value, string $scope = 'page' ): void {
-
-        $cv_param_name = 'cv' . $slot;
-        $cv_param_value = $name . '=' . $value;
-
-        if ( strlen( $cv_param_value ) > 65 ) {
-
-            sdk::debug( 'Custom variable name + value is too large. Must be less than 64 characters.' );
-            return;
-        }
-
-        switch ( $scope ) {
-
-            case 'session':
-
-                if ( ! $this->getSiteId() ) {
-
-                    sdk::debug( 'Set the site id before setting a session-scoped custom variable.' );
-                    return;
-                }
-
-                $this->initSessionStore();
-                $this->state->set( $this->sessionStore(), $cv_param_name, $cv_param_value );
-                unset( $this->page_state[ $cv_param_name ] );
-                $this->state->clear( 'b', $cv_param_name );
-                break;
-
-            case 'visitor':
-
-                $this->state->set( 'v', $cv_param_name, $cv_param_value );
-                unset( $this->page_state[ $cv_param_name ] );
-
-                if ( $this->getSiteId() ) {
-
-                    $this->initSessionStore();
-                    $this->state->clear( $this->sessionStore(), $cv_param_name );
-                }
-
-                $this->state->clear( 'b', $cv_param_name );
-                break;
-
-            default:
-
-                $this->page_state[ $cv_param_name ] = $cv_param_value;
-        }
-    }
-
-    public function getCustomVar( int $slot ): string {
-
-        $cv_param_name = 'cv' . $slot;
-
-        // check request/page level
-        $cv = $this->getGlobalEventProperty( $cv_param_name ) ?: ( $this->page_state[ $cv_param_name ] ?? null );
-
-        //check session store
-        if ( ! $cv && $this->getSiteId() ) {
-
-            $cv = $this->state->get( $this->sessionStore(), $cv_param_name );
-        }
-
-        // check visitor store
-        if ( ! $cv ) {
-
-            $cv = $this->state->get( 'v', $cv_param_name );
-        }
-
-        return (string) $cv;
-    }
-
-    public function deleteCustomVar( int $slot ): void {
-
-        $cv_param_name = 'cv' . $slot;
-        unset( $this->page_state[ $cv_param_name ] );
-
-        if ( $this->getSiteId() ) {
-
-            $this->state->clear( $this->sessionStore(), $cv_param_name );
-        }
-
-        $this->state->clear( 'b', $cv_param_name );
-        //clear visitor level
-        $this->state->clear( 'v', $cv_param_name );
-        // clear page level
-        $this->deleteGlobalEventProperty( $cv_param_name );
-
-        sdk::debug( "Deleting custom variable named $cv_param_name in slot $slot." );
-    }
-
-    /**
-     * @deprecated OWA infers organic search on the server; the tracker no longer does.
-     */
-    public function addOrganicSearchEngine( string $domain, string $query_param, bool $prepend = false ): void {
     }
 
     /**
@@ -1179,11 +1201,11 @@ class TrackerClient extends OwaClient {
     /**
      * Headers that let OWA attribute a request to the visitor rather than to
      * this server: OWA reads the IP, user agent and language from the request,
-     * never from event properties.
+     * never from event properties, and its spam detection reads the rest.
      *
      * @return array<string, string>
      */
-    private function visitorHeaders( bool $from_request ): array {
+    private function visitorHeaders( bool $from_request, string $page_location ): array {
 
         $headers = [];
 
@@ -1207,11 +1229,34 @@ class TrackerClient extends OwaClient {
             $headers['X-Forwarded-For'] = $ip;
         }
 
-        $language = $from_request ? $this->getServerParam( 'HTTP_ACCEPT_LANGUAGE' ) : null;
+        if ( ! $from_request ) {
+
+            return $headers;
+        }
+
+        $language = $this->getServerParam( 'HTTP_ACCEPT_LANGUAGE' );
 
         if ( $language ) {
 
             $headers['Accept-Language'] = (string) $language;
+        }
+
+        foreach ( self::FORWARDED_BROWSER_HEADERS as $header => $server_key ) {
+
+            $value = $this->getServerParam( $server_key );
+
+            if ( is_string( $value ) && $value !== '' ) {
+
+                $headers[ $header ] = $value;
+            }
+        }
+
+        // the page's origin, as a browser's default referrer policy sends it with the JS tracker's beacon
+        $page = parse_url( $page_location );
+
+        if ( is_array( $page ) && isset( $page['scheme'], $page['host'] ) ) {
+
+            $headers['Referer'] = $page['scheme'] . '://' . $page['host'] . ( isset( $page['port'] ) ? ':' . $page['port'] : '' ) . '/';
         }
 
         return $headers;
@@ -1222,24 +1267,24 @@ class TrackerClient extends OwaClient {
      *
      * GET normally; a POST form body when the URL would exceed
      * GET_CHARACTER_LIMIT. log.php answers before processing the event (a GIF
-     * for GET, a redirect for POST), so acceptance means the request was
-     * received, not that the event was stored.
+     * for GET, 204 for POST), so acceptance means the request was received,
+     * not that the event was stored.
      */
     private function logEvent( TrackingEvent $event, bool $from_request ): bool {
 
+        self::renameLegacyPageUrl( $event );
+
         $params = $event->getProperties();
         $params['event_type'] = $event->getEventType();
+        $params['beacon_version'] = self::BEACON_VERSION;
 
-        $params = $this->ns( self::wireValues( $params ) );
-        $query = http_build_query( $params, '', '&', PHP_QUERY_RFC3986 );
+        $query = http_build_query( self::wireValues( $params ), '', '&', PHP_QUERY_RFC3986 );
 
         $url = $this->getSetting( 'instance_url' ) . self::LOG_ENDPOINT;
 
-        $headers = $this->visitorHeaders( $from_request ) + [
+        $headers = $this->visitorHeaders( $from_request, (string) ( $params['page_location'] ?? '' ) ) + [
             'Accept' => 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
         ];
-
-        $this->last_errors = [];
 
         if ( strlen( $url ) + 1 + strlen( $query ) > self::GET_CHARACTER_LIMIT ) {
 
@@ -1262,6 +1307,24 @@ class TrackerClient extends OwaClient {
         }
 
         return $accepted;
+    }
+
+    /**
+     * page_url, the 1.x name, becomes page_location, as the JS tracker renames it.
+     */
+    private static function renameLegacyPageUrl( TrackingEvent $event ): void {
+
+        if ( ! $event->isSet( 'page_url' ) ) {
+
+            return;
+        }
+
+        if ( ! $event->isSet( 'page_location' ) ) {
+
+            $event->set( 'page_location', $event->get( 'page_url' ) );
+        }
+
+        unset( $event->properties['page_url'] );
     }
 
     /**
