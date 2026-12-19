@@ -192,20 +192,6 @@ class TrackerClient extends OwaClient {
     }
 
     /**
-     * @deprecated Use setEventProperty() or setUserProperty() for your own
-     * values, and set a built-in property such as page_location on the
-     * TrackingEvent passed to trackPageView() or trackEvent().
-     *
-     * A property sent with every event, under the name given. OWA drops a
-     * name it does not register.
-     */
-    public function setProperty( string $name, mixed $value ): void {
-
-        // the 1.x name, as the JS tracker renames it
-        $this->setGlobalEventProperty( $name === 'page_url' ? 'page_location' : $name, $value );
-    }
-
-    /**
      * A custom event property, sent with every event this tracker sends:
      * eps_<name>, or epn_<name> for a number.
      *
@@ -1110,17 +1096,6 @@ class TrackerClient extends OwaClient {
         }
 
         return null;
-    }
-
-    /**
-     * @deprecated OWA assigns a Profile's tracking id; read it from OWA or
-     * from ProfilesClient::addProfile().
-     *
-     * The md5 of $value, as SDK 1.x made site ids.
-     */
-    public function createSiteId( string $value ): string {
-
-        return md5( $value );
     }
 
     // sets cookies domain

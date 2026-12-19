@@ -538,26 +538,21 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 2, $this->cookieValue( 'owa_s_' . self::SITE )['seq'] );
     }
 
-    public function testEventPropertyBeatsGlobalBeatsState(): void {
+    public function testEventPropertyBeatsPageAndState(): void {
 
         $tracker = $this->tracker();
-        $tracker->setProperty( 'page_url', 'https://www.example.com/global' );
-        $tracker->setProperty( 'session_id', 'from-global' );
-        $tracker->trackPageView();
-
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'https://www.example.com/global', $p['page_location'], 'page_url is the 1.x name' );
-        $this->assertSame( 'from-global', $p['session_id'] );
 
         $event = new TrackingEvent();
         $event->set( 'page_url', 'https://www.example.com/event' );
+        $event->set( 'page_title', 'From the event' );
+        $tracker->setPageTitle( 'From the page' );
         $tracker->trackPageView( $event );
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'https://www.example.com/event', $p['page_location'] );
+        $this->assertSame( 'https://www.example.com/event', $p['page_location'], 'page_url is the 1.x name' );
         $this->assertArrayNotHasKey( 'page_url', $p );
+        $this->assertSame( 'From the event', $p['page_title'] );
     }
 
     public function testCustomProperties(): void {

@@ -237,13 +237,12 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
   | `setPageType( $type )` | the content group | `setContentGroup()` |
   | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
   | `getCustomVar()`, `deleteCustomVar()` | nothing; `getCustomVar()` returns `''` | |
-  | `setProperty( $name, $value )` | a property under the name given | `setEventProperty()`, `setUserProperty()`; a built-in such as `page_location` on the `TrackingEvent` |
-  | `createSiteId( $value )` | the md5 of `$value`, as 1.x made site ids | the tracking id OWA assigns |
 | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
 - `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
 - **A delayed transaction needs the visitor id** as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`, or use `trackPurchase()` with both; see [Purchases sent later](#purchases-sent-later). SDK 1.x sent only `original_session_id`, which OWA 2.0 drops.
 - Campaign attribution is made by OWA from the page URL. The SDK no longer writes the `owa_c` cookie; `trafficAttributionMode`, `campaignAttributionWindow`, `campaign_params` and `max_prior_campaigns` are ignored, and `getCampaignProperties()`, `getCampaignState()` and `setCampaignCookie()` are removed.
+- `setProperty()` and `createSiteId()` are removed. Custom values go through `setEventProperty()` and `setUserProperty()`, and OWA assigns a Profile's tracking id.
 - A new visitor always starts a new session, as in the JavaScript tracker.
 - `Sec-GPC: 1` is honoured like `DNT: 1`, and both erase the tracker's cookies.
 - Visitor and session ids are random numbers from 2^62 to 2^63, as the JavaScript tracker mints them.
