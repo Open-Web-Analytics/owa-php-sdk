@@ -239,7 +239,7 @@ Tracking code written for SDK 1.x keeps working: every 1.x tracker method is sti
   | `setPageType( $type )` | the content group | `setContentGroup()` |
   | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
   | `getCustomVar()`, `deleteCustomVar()` | nothing; `getCustomVar()` returns `''` | |
-| `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
+  | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
 - `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
 - **A delayed transaction needs the visitor id** as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`, or use `trackPurchase()` with both; see [Purchases sent later](#purchases-sent-later). SDK 1.x sent only `original_session_id`, which OWA 2.0 drops.
