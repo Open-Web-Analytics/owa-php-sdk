@@ -1,0 +1,133 @@
+name: Release
+
+# Actions > Release > Run workflow, with the version. It opens the version
+# bump as a pull request, runs CI (and, from master, the OWA compatibility
+# checks) on it, merges it, and makes a DRAFT GitHub release on the merge
+# commit. Nothing is tagged until the draft is published by hand; Packagist
+# then picks the tag up, and tag-check.yml checks it.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version, such as 2.2.0
+        required: true
+      base:
+        description: Branch to release from
+        type: choice
+        options: [ master, 1.x ]
+        default: master
+      notes:
+        description: Release notes, Markdown. Left empty, the draft has GitHub's generated notes to edit
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Bump to ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.bump.outputs.sha }}
+      pr: ${{ steps.bump.outputs.pr }}
+    env:
+      VERSION: ${{ inputs.version }}
+      BASE: ${{ inputs.base }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+
+      - name: Check the version
+        run: |
+          printf '%s' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Not a version: $VERSION"; exit 1; }
+          case "$BASE" in
+            1.x) printf '%s' "$VERSION" | grep -qE '^1\.' || { echo "1.x releases are 1.*"; exit 1; } ;;
+            *)   printf '%s' "$VERSION" | grep -qE '^1\.' && { echo "1.* releases come from 1.x"; exit 1; } ;;
+          esac
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then echo "Tag $VERSION exists"; exit 1; fi
+          current=$(sed -nE "s/.*const VERSION = '([^']+)';.*/\1/p" src/sdk.php)
+          if [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -1)" != "$VERSION" ] || [ "$current" = "$VERSION" ]; then
+            echo "$VERSION is not after $BASE's $current"; exit 1
+          fi
+          echo "$BASE: $current -> $VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open the bump pull request
+        id: bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "release/$VERSION"
+          sed -i -E "s/(const VERSION = ')[^']+(';)/\1$VERSION\2/" src/sdk.php
+          grep -q "const VERSION = '$VERSION';" src/sdk.php || { echo "VERSION not found in src/sdk.php"; exit 1; }
+          git commit -qam "$VERSION"
+          git push -q origin "release/$VERSION"
+          url=$(gh pr create --base "$BASE" --head "release/$VERSION" --title "$VERSION" --body "Opened by the Release workflow: VERSION $VERSION.")
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "pr=${url##*/}" >> "$GITHUB_OUTPUT"
+          echo "Pull request: $url" >> "$GITHUB_STEP_SUMMARY"
+
+  # a pull request opened with this workflow's token starts no workflows of its own
+  ci:
+    name: CI
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  compat:
+    name: OWA compatibility
+    needs: prepare
+    # they test against OWA 2.x; 1.x targets OWA 1.14
+    if: inputs.base == 'master'
+    uses: ./.github/workflows/owa-compat.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  publish:
+    name: Merge and draft ${{ inputs.version }}
+    needs: [ prepare, ci, compat ]
+    if: always() && needs.prepare.result == 'success' && needs.ci.result == 'success' && (needs.compat.result == 'success' || needs.compat.result == 'skipped')
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+      PR: ${{ needs.prepare.outputs.pr }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Merge the pull request
+        run: |
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$SHA"
+          merge=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json mergeCommit -q .mergeCommit.oid)
+          [ -n "$merge" ] || { echo "No merge commit"; exit 1; }
+          echo "MERGE=$merge" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MERGE }}
+
+      - name: Check the merge commit
+        run: |
+          grep -q "const VERSION = '$VERSION';" src/sdk.php || { echo "VERSION at $MERGE is not $VERSION"; exit 1; }
+          extra=$(git archive HEAD | tar -t | grep -vE '^(LICENSE|README\.md|composer\.json|owa-autoloader\.php|src/.*)$' || true)
+          [ -z "$extra" ] || { echo "Not export-ignore'd: $extra"; exit 1; }
+
+      - name: Draft the release
+        env:
+          # a 1.x release is not the latest
+          LATEST: ${{ inputs.base == 'master' }}
+        run: |
+          if [ -n "$NOTES" ]; then
+            url=$(gh release create "$VERSION" --draft --target "$MERGE" --title "$VERSION" --latest="$LATEST" --notes "$NOTES")
+          else
+            url=$(gh release create "$VERSION" --draft --target "$MERGE" --title "$VERSION" --latest="$LATEST" --generate-notes)
+          fi
+          echo "Draft release: $url. Publish it to tag $MERGE as $VERSION." >> "$GITHUB_STEP_SUMMARY"

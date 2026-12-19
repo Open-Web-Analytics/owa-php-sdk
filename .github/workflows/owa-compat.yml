@@ -16,12 +16,19 @@ on:
   # sent by OWA's release workflow: client_payload.ref is the new tag
   repository_dispatch:
     types: [ owa-release ]
+  # run by release.yml on the version bump it is about to merge
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: owa-compat-${{ github.ref }}
+  group: owa-compat-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
@@ -59,6 +66,8 @@ jobs:
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Checkout OWA ${{ matrix.owa }}
         uses: actions/checkout@v4
@@ -129,6 +138,8 @@ jobs:
     steps:
       - name: Checkout SDK
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Checkout OWA ${{ matrix.owa }}
         uses: actions/checkout@v4

@@ -1,0 +1,33 @@
+name: Tag check
+
+# A tag must name the version its commit carries in sdk::VERSION. The
+# Release workflow checks before it tags; this catches a tag made any other
+# way, such as by publishing a draft release.
+on:
+  push:
+    tags: [ '*' ]
+  release:
+    types: [ published ]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: VERSION matches the tag
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || github.ref_name }}
+
+      - name: Compare
+        run: |
+          version=$(sed -nE "s/.*const VERSION = '([^']+)';.*/\1/p" src/sdk.php)
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG is on a commit whose sdk::VERSION is $version"
+            exit 1
+          fi
+          echo "Tag $TAG matches sdk::VERSION"
