@@ -54,12 +54,13 @@ Tracking methods return `true` when OWA received the request. OWA answers before
 |---|---|
 | `trackPageView()` | `page_view` |
 | `trackCustomEvent( $name, $properties )` | a custom event. `$name` starts with a letter and holds only letters, digits and underscores, at most 40; OWA's own event names are refused |
-| `trackAction( $name, $group, $label, $value )` | OWA records it as a custom event named `$name`, with the properties `group`, `label` and `value` |
-| `trackSyndicationFeed( $format, $subscription_id )` | the custom event `feed_request`, with `feed_format` and `feed_subscription_id` |
+| `trackSiteSearch( $params )` | `view_search_results` with the search term, when the page URL carries one in `q`, `s`, `search`, `query` or `keyword` (`setSearchQueryParams()` changes the list); otherwise nothing |
 | `trackPurchase( $purchase )`, `trackRefund( $refund )` | `purchase`, `refund`; see [Ecommerce](#ecommerce) |
 
+The methods have the names and arguments of the JavaScript tracker's commands. A custom event's properties are sent under the names given, so custom properties carry their prefix, `eps_` for text and `epn_` for a number:
+
 ```php
-$tracker->trackCustomEvent( 'video_play', [ 'title' => 'Intro', 'seconds' => 42 ] );
+$tracker->trackCustomEvent( 'video_play', [ 'eps_title' => 'Intro', 'epn_seconds' => 42 ] );
 ```
 
 ### Properties
@@ -67,7 +68,7 @@ $tracker->trackCustomEvent( 'video_play', [ 'title' => 'Intro', 'seconds' => 42 
 ```php
 $tracker->setEventProperty( 'section', 'shop' );   // sent with every event from this tracker
 $tracker->setUserProperty( 'plan', 'pro' );        // recorded by OWA against the visitor
-$tracker->setUserId( $account->id );               // your own id for a signed-in person; setUserId( '' ) on sign-out
+$tracker->setUserId( $account->id );               // your own id for a signed-in person; setUserId() on sign-out
 $tracker->setContentGroup( 'article' );            // the page's content group
 $tracker->setCurrency( 'EUR' );
 $tracker->setConsentState( 'granted' );            // or 'denied'
@@ -96,7 +97,7 @@ $tracker->trackRefund( [ 'transaction_id' => 'T-1001', 'value' => 30.00 ] );
 
 An item takes `item_id`, `item_name`, `item_category`, `item_brand`, `item_variant`, `coupon`, `price`, `quantity` and `discount`; one with neither `item_id` nor `item_name` is dropped. A refund without `items` refunds the whole purchase.
 
-`addTransaction()`, `addTransactionLineItem()` and `trackTransaction()` still work and send a `purchase`.
+`addTransaction()`, `addTransactionLineItem()` and `trackTransaction()` send a `purchase` too, as the JavaScript tracker's commands of those names do.
 
 ### Purchases sent later
 
@@ -120,7 +121,7 @@ $tracker->trackPurchase( [
 
 Such a purchase is sent without the current request's cookies, IP address or user agent, and sets no cookies. OWA dates every event by when it arrives, so the purchase is recorded at the time it is sent. OWA refuses an event without both ids; the SDK does not send one.
 
-`trackStatelessEvent()` sends any event this way, and `addTransaction()` takes the two ids as its last arguments.
+`trackStatelessEvent()` sends any event this way.
 
 ### The visitor's IP address and user agent
 
@@ -226,16 +227,24 @@ Requests reach the route through `api/index.php?rest_params=<route>`, which need
 - OWA 2.0 is required. OWA 1.14 sites stay on SDK 1.2.
 - **REST:** `createSites()` and `SitesClient` are removed: use `createProfiles()`. A site is an Observation Profile, and its `site_id` is the `profileId`. `addProfile()` takes `propertyName` where `addSite()` took `name`, and has no `site_family`. API keys and request signatures are no longer sent (OWA 2.0 refuses them): use an application password. `generateRequestSignature()`, `setDefaultParams()` and `ns()` are removed, and `makeRequest()` takes a method, the route segments, a query and a body.
 - **Events** are sent in the JavaScript tracker's current format: `page_view` and `purchase` instead of `base.page_request` and `ecommerce.transaction`, without the `owa_` prefix, and each with its position in the session (`event_seq`).
-- `trackSyndicationFeed()` sends the custom event `feed_request`. OWA 2.0 refuses `base.feed_request`.
-- `setCustomVar()` sets an event property, or a user property for the `visitor` scope; the slot is ignored. `getCustomVar()` and `deleteCustomVar()` are removed. `maxCustomVars` is gone.
-- `setPageType()` sets the content group. `setUserName()` and `setUserEmail()` set the user properties `user_name` and `user_email`; the user name is no longer kept in the visitor cookie.
-- Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it. The billing country, state and city are accepted and not sent.
-- A delayed transaction needs the visitor id as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`. It was sent as `original_session_id`, which OWA 2.0 drops.
+- **Removed tracker methods**, with what replaces them:
+
+  | 1.x | 2.0 |
+  |---|---|
+  | `trackAction( $name, $group, $label, $value )` | `trackCustomEvent( $name, [ 'eps_group' => $group, 'eps_label' => $label, 'epn_value' => $value ] )` |
+  | `trackSyndicationFeed( $format, $id )` | `trackCustomEvent( 'feed_request', [ 'eps_feed_format' => $format, 'eps_feed_subscription_id' => $id ] )` |
+  | `setCustomVar( $slot, $name, $value, $scope )` | `setEventProperty( $name, $value )`, or `setUserProperty( $name, $value )` for the `visitor` scope |
+  | `getCustomVar()`, `deleteCustomVar()` | none |
+  | `setPageType( $type )` | `setContentGroup( $type )` |
+  | `setUserName( $name )`, `setUserEmail( $email )` | `setUserProperty( 'user_name', $name )`, `setUserProperty( 'user_email', $email )` |
+  | `addTransaction()`'s `$page_url` and `$session_id` | `trackPurchase()` with `visitor_id` and `session_id`; see [Purchases sent later](#purchases-sent-later) |
+
+- `addTransaction()` takes the JavaScript tracker's arguments: the billing city, state and country, in that order, are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
+- A delayed purchase needs the visitor id as well as the session id. SDK 1.x sent it as `original_session_id`, which OWA 2.0 drops.
 - Campaign attribution is made by OWA from the page URL. The SDK no longer writes the `owa_c` cookie, and `trafficAttributionMode`, `campaignAttributionWindow`, `campaign_params`, `max_prior_campaigns`, the `setCampaign*Key()` methods, `getCampaignProperties()`, `getCampaignState()`, `setCampaignCookie()` and `addOrganicSearchEngine()` are removed. A Property's campaign parameters are set in OWA.
 - A new visitor always starts a new session, as in the JavaScript tracker.
 - `Sec-GPC: 1` is honoured like `DNT: 1`, and both erase the tracker's cookies.
 - Visitor and session ids are random numbers from 2^62 to 2^63, as the JavaScript tracker mints them.
-- `trackAction()`'s value is sent only when given.
 
 ## Development
 

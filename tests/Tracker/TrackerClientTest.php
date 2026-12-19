@@ -229,7 +229,7 @@ class TrackerClientTest extends TestCase {
         $tracker = $this->tracker();
 
         $this->assertTrue( $tracker->trackPageView() );
-        $this->assertTrue( $tracker->trackAction( 'signup' ) );
+        $this->assertTrue( $tracker->trackCustomEvent( 'signup' ) );
     }
 
     public function testSessionCookieIsNotWrittenOnTransportFailure(): void {
@@ -351,46 +351,10 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 'Custom/1.0', $h['User-Agent'] );
     }
 
-    public function testDelayedTransactionCarriesItsVisitorAndSessionOnly(): void {
-
-        $_SERVER['HTTP_SEC_FETCH_MODE'] = 'navigate';
-
-        $tracker = $this->tracker();
-        $tracker->addTransaction( 'order-9', 'web', 10.5, 1, 2, 'stripe', 'DE', 'BE', 'Berlin', '', '5000000000987654321', '5000000000123456789' );
-        $tracker->addTransactionLineItem( 'order-9', 'SKU-1', 'Mug', 'kitchen', 10, 2 );
-
-        $this->assertTrue( $tracker->trackTransaction() );
-
-        $req = $this->transport->last();
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'purchase', $p['event_type'] );
-        $this->assertSame( '5000000000987654321', $p['session_id'] );
-        $this->assertSame( '5000000000123456789', $p['visitor_id'] );
-        $this->assertSame( '2', $p['beacon_version'] );
-        $this->assertSame( 'SKU-1', $p['ct_line_items'][0]['item_id'] );
-        $this->assertArrayNotHasKey( 'event_seq', $p );
-        $this->assertArrayNotHasKey( 'original_session_id', $p );
-        $this->assertSame( TrackerClient::USER_AGENT, $req['headers']['User-Agent'] );
-        $this->assertArrayNotHasKey( 'X-Forwarded-For', $req['headers'] );
-        $this->assertArrayNotHasKey( 'Sec-Fetch-Mode', $req['headers'] );
-        $this->assertSame( [], $this->written, 'stateless tracking sets no cookies' );
-    }
-
-    public function testDelayedTransactionWithoutVisitorIdIsNotSent(): void {
-
-        $tracker = $this->tracker();
-        $tracker->addTransaction( 'order-9', 'web', 10.5, 0, 0, '', '', '', '', '', '5000000000987654321' );
-
-        $this->assertFalse( $tracker->trackTransaction() );
-        $this->assertSame( [ 'Not sent: the event has no visitor_id.' ], $tracker->getLastErrors() );
-        $this->assertSame( [], $this->transport->requests );
-    }
-
     public function testTransactionSendsPurchaseWithItemsAndNoBillingAddress(): void {
 
         $tracker = $this->tracker();
-        $tracker->addTransaction( 1001, 'web', '25.00', 0, 5, 'paypal', 'US', 'CA', 'Oakland' );
+        $tracker->addTransaction( 1001, 'web', '25.00', 0, 5, 'paypal', 'Oakland', 'CA', 'US' );
 
         $this->assertTrue( $tracker->addTransactionLineItem( 1001, 'SKU-1', 'Mug', 'kitchen', '10.5', 2 ) );
         $this->assertTrue( $tracker->addTransactionLineItem( 1001, '', 'Gift wrap' ) );
@@ -560,14 +524,11 @@ class TrackerClientTest extends TestCase {
         $tracker->trackPageView();
         $first = $this->transport->lastParams();
 
-        $tracker->trackAction( 'signup', 'forms', 'footer', 1 );
+        $tracker->trackCustomEvent( 'signup', [ 'eps_form' => 'footer' ] );
         $second = $this->transport->lastParams();
 
-        $this->assertSame( 'track.action', $second['event_type'] );
-        $this->assertSame( 'signup', $second['action_name'] );
-        $this->assertSame( 'forms', $second['action_group'] );
-        $this->assertSame( 'footer', $second['action_label'] );
-        $this->assertSame( '1', $second['numeric_value'] );
+        $this->assertSame( 'signup', $second['event_type'] );
+        $this->assertSame( 'footer', $second['eps_form'] );
         $this->assertSame( $first['session_id'], $second['session_id'] );
         $this->assertSame( $first['visitor_id'], $second['visitor_id'] );
         $this->assertSame( '1', $first['event_seq'] );
@@ -575,19 +536,6 @@ class TrackerClientTest extends TestCase {
         $this->assertArrayNotHasKey( 'is_new_session_start', $second );
         $this->assertArrayNotHasKey( 'is_new_visitor_created', $second );
         $this->assertSame( 2, $this->cookieValue( 'owa_s_' . self::SITE )['seq'] );
-    }
-
-    public function testActionSendsOnlyWhatWasGiven(): void {
-
-        $this->tracker()->trackAction( 'signup' );
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'signup', $p['action_name'] );
-
-        foreach ( [ 'action_group', 'action_label', 'numeric_value' ] as $gone ) {
-
-            $this->assertArrayNotHasKey( $gone, $p, $gone );
-        }
     }
 
     public function testEventPropertyBeatsGlobalBeatsState(): void {
@@ -635,34 +583,18 @@ class TrackerClientTest extends TestCase {
         $this->assertArrayNotHasKey( 'plan', $this->cookieValue( 'owa_v' ), 'user properties are not stored in a cookie' );
     }
 
-    public function testCustomVariablesBecomeCustomProperties(): void {
-
-        $tracker = $this->tracker();
-        $tracker->setCustomVar( 1, 'section', 'shop' );
-        $tracker->setCustomVar( 2, 'plan', 'pro', 'session' );
-        $tracker->setCustomVar( 3, 'cohort', 'b', 'visitor' );
-        $tracker->trackPageView();
-
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'shop', $p['eps_section'] );
-        $this->assertSame( 'pro', $p['eps_plan'], 'OWA keeps no session-scoped custom values' );
-        $this->assertSame( 'b', $p['vps_cohort'] );
-        $this->assertSame( [], preg_grep( '/^cv\d/', array_keys( $p ) ) );
-    }
-
-    public function testTrackCustomEvent(): void {
+    public function testTrackCustomEventSendsPropertiesUnderTheNamesGiven(): void {
 
         $tracker = $this->tracker();
 
-        $this->assertTrue( $tracker->trackCustomEvent( 'video_play', [ 'title' => 'Intro', 'seconds' => 42, 'eps_ready' => 'no' ] ) );
+        $this->assertTrue( $tracker->trackCustomEvent( 'video_play', [ 'eps_title' => 'Intro', 'epn_seconds' => 42, 'search_term' => 'soup' ] ) );
 
         $p = $this->transport->lastParams();
 
         $this->assertSame( 'video_play', $p['event_type'] );
         $this->assertSame( 'Intro', $p['eps_title'] );
         $this->assertSame( '42', $p['epn_seconds'] );
-        $this->assertSame( 'no', $p['eps_eps_ready'], 'names are always prefixed' );
+        $this->assertSame( 'soup', $p['search_term'] );
         $this->assertSame( '1', $p['event_seq'] );
     }
 
@@ -676,7 +608,6 @@ class TrackerClientTest extends TestCase {
             'reserved any case' => [ 'Page_View', [], 'Event name Page_View refused: OWA reserves it.' ],
             'owa_ prefix'       => [ 'owa_thing', [], 'Event name owa_thing refused: OWA reserves it.' ],
             'dotted 1.x name'   => [ 'base.feed_request', [], 'Event name base.feed_request refused: it must start with a letter and contain only letters, digits and underscores (max 40).' ],
-            'bad property'      => [ 'video_play', [ 'a b' => 1 ], 'Property name a b refused: it must start with a letter and contain only letters, digits and underscores (max 40).' ],
         ];
     }
 
@@ -690,15 +621,39 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( [], $this->transport->requests );
     }
 
-    public function testSyndicationFeedIsACustomEvent(): void {
+    public function testSiteSearchSendsTheFirstSearchTermFound(): void {
 
-        $this->assertTrue( $this->tracker()->trackSyndicationFeed( 'atom', 'sub-1' ) );
+        $_SERVER['REQUEST_URI'] = '/results?page=2&s=&query=chicken+soup&keyword=later&q2=x';
+
+        $this->assertTrue( $this->tracker()->trackSiteSearch() );
 
         $p = $this->transport->lastParams();
 
-        $this->assertSame( 'feed_request', $p['event_type'] );
-        $this->assertSame( 'atom', $p['eps_feed_format'] );
-        $this->assertSame( 'sub-1', $p['eps_feed_subscription_id'] );
+        $this->assertSame( 'view_search_results', $p['event_type'] );
+        $this->assertSame( 'chicken soup', $p['search_term'], 'an empty s is passed over; query comes before keyword' );
+    }
+
+    public function testSiteSearchWithItsOwnParameters(): void {
+
+        $_SERVER['REQUEST_URI'] = '/results?q=default&term=%E2%82%AC+deals&term=second';
+
+        $tracker = $this->tracker();
+        $tracker->setSearchQueryParams( [ ' term ', '' ] );
+
+        $this->assertTrue( $tracker->trackSiteSearch() );
+        $this->assertSame( '€ deals', $this->transport->lastParams()['search_term'], 'the first value' );
+
+        $this->assertTrue( $tracker->trackSiteSearch( [ 'q' ] ) );
+        $this->assertSame( 'default', $this->transport->lastParams()['search_term'] );
+    }
+
+    public function testNoSearchTermSendsNothing(): void {
+
+        $tracker = $this->tracker();
+
+        $this->assertFalse( $tracker->trackSiteSearch() );
+        $this->assertSame( [], $tracker->getLastErrors() );
+        $this->assertSame( [], $this->transport->requests );
     }
 
     public function testUserIdIsKeptOnTheVisitorUntilCleared(): void {
@@ -710,31 +665,17 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( 'member-17', $this->transport->lastParams()['user_id'] );
         $this->assertSame( 'member-17', $this->cookieValue( 'owa_v' )['user_id'] );
 
-        $tracker->setUserId( '' );
-        $tracker->trackAction( 'sign_out' );
+        $tracker->setUserId();
+        $tracker->trackCustomEvent( 'sign_out' );
 
         $this->assertArrayNotHasKey( 'user_id', $this->transport->lastParams() );
         $this->assertArrayNotHasKey( 'user_id', $this->cookieValue( 'owa_v' ) );
     }
 
-    public function testUserNameAndEmailAreUserProperties(): void {
-
-        $tracker = $this->tracker();
-        $tracker->setUserName( 'Member 17' );
-        $tracker->setUserEmail( 'm17@example.com' );
-        $tracker->trackPageView();
-
-        $p = $this->transport->lastParams();
-
-        $this->assertSame( 'Member 17', $p['vps_user_name'] );
-        $this->assertSame( 'm17@example.com', $p['vps_user_email'] );
-        $this->assertArrayNotHasKey( 'user_name', $this->cookieValue( 'owa_v' ) );
-    }
-
     public function testContentGroupCurrencyAndConsent(): void {
 
         $tracker = $this->tracker();
-        $tracker->setPageType( 'article' );
+        $tracker->setContentGroup( 'article' );
         $tracker->setCurrency( ' eur ' );
         $tracker->setConsentState( 'Granted' );
         $tracker->trackPageView();
@@ -747,7 +688,7 @@ class TrackerClientTest extends TestCase {
 
         $tracker->setContentGroup( 'product' );
         $tracker->setConsentState( 'maybe' );
-        $tracker->trackAction( 'view_item' );
+        $tracker->trackCustomEvent( 'view_item' );
 
         $p = $this->transport->lastParams();
 
