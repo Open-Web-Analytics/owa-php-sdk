@@ -119,7 +119,7 @@ $tracker->trackPurchase( [
 ] );
 ```
 
-Such a purchase is sent without the current request's cookies, IP address or user agent, and sets no cookies. OWA dates every event by when it arrives, so the purchase is recorded at the time it is sent. OWA refuses an event without both ids; the SDK does not send one.
+Such a purchase is sent without the current request's cookies, IP address or user agent, and sets no cookies. OWA dates every event by when it arrives, so the purchase is recorded at the time it is sent. OWA refuses an event without both ids, so the SDK does not send one: it returns `false` and writes the reason to PHP's error log.
 
 `trackStatelessEvent()` sends any event this way.
 

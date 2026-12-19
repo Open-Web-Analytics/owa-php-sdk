@@ -744,14 +744,29 @@ class TrackerClientTest extends TestCase {
         $this->assertSame( [], $this->written, 'stateless tracking sets no cookies' );
     }
 
-    public function testSdk1DelayedTransactionWithoutVisitorIdIsNotSent(): void {
+    public function testSdk1DelayedTransactionWithoutVisitorIdIsNotSentAndIsLogged(): void {
 
-        $tracker = $this->tracker();
-        $tracker->addTransaction( 'order-9', 'web', 10.5, 0, 0, '', '', '', '', '', '5000000000987654321' );
+        $log = tempnam( sys_get_temp_dir(), 'owa-sdk-test-' );
+        $previous = ini_set( 'error_log', $log );
 
-        $this->assertFalse( $tracker->trackTransaction() );
+        try {
+
+            $tracker = $this->tracker();
+            $tracker->addTransaction( 'order-9', 'web', 10.5, 0, 0, '', '', '', '', '', '5000000000987654321' );
+
+            $this->assertFalse( $tracker->trackTransaction() );
+
+        } finally {
+
+            ini_set( 'error_log', (string) $previous );
+            $written = (string) file_get_contents( $log );
+            unlink( $log );
+        }
+
         $this->assertSame( [ 'Not sent: the event has no visitor_id.' ], $tracker->getLastErrors() );
         $this->assertSame( [], $this->transport->requests );
+        $this->assertStringContainsString( 'OWA SDK: purchase Not sent: the event has no visitor_id.', $written );
+        $this->assertStringNotContainsString( '5000000000987654321', $written, 'no visitor data in the log' );
     }
 
     public function testSdk1CampaignSettersDoNothing(): void {

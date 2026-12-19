@@ -605,7 +605,8 @@ class TrackerClient extends OwaClient {
             if ( ! $event->get( $required ) ) {
 
                 $this->last_errors = [ "Not sent: the event has no {$required}." ];
-                sdk::debug( $this->last_errors[0] );
+                // in the error log, not only debug: 1.x code sent a delayed transaction without a visitor id
+                error_log( sprintf( 'OWA SDK: %s %s', $event->getEventType(), $this->last_errors[0] ) );
                 return false;
             }
         }
