@@ -177,9 +177,9 @@ class TrackerClient extends OwaClient {
         return '.' . $domain;
     }
 
-    public function setPageTitle( string $value ): void {
+    public function setPageTitle( string $title ): void {
 
-        $this->page_state['page_title'] = $value;
+        $this->page_state['page_title'] = $title;
     }
 
     /**
@@ -716,12 +716,21 @@ class TrackerClient extends OwaClient {
         return $collected;
     }
 
-    public function trackPageView( ?TrackingEvent $event = null ): bool {
+    /**
+     * Sends a page view for the current request's URL, or for $url in its
+     * place, as the JS tracker's trackPageView( url ). A TrackingEvent, as
+     * SDK 1.x took, is sent as the page view.
+     */
+    public function trackPageView( TrackingEvent|string|null $url = null ): bool {
 
-        if ( $event ) {
+        if ( $url instanceof TrackingEvent ) {
 
-            $event->setEventType( 'page_view' );
-            $this->pageview_event = $event;
+            $url->setEventType( 'page_view' );
+            $this->pageview_event = $url;
+
+        } elseif ( is_string( $url ) && $url !== '' ) {
+
+            $this->pageview_event->set( 'page_location', $url );
         }
 
         return $this->trackEvent( $this->pageview_event );
@@ -740,17 +749,17 @@ class TrackerClient extends OwaClient {
      * @return bool true when OWA received the request; false for a refused
      *              name (see getLastErrors()) or a failed request
      */
-    public function trackCustomEvent( string $event_name, array $properties = [] ): bool {
+    public function trackCustomEvent( string $event_type, array $properties = [] ): bool {
 
         $this->last_errors = [];
 
-        if ( ! preg_match( self::NAME_PATTERN, $event_name ) ) {
+        if ( ! preg_match( self::NAME_PATTERN, $event_type ) ) {
 
-            $this->last_errors = [ "Event name {$event_name} refused: it must start with a letter and contain only letters, digits and underscores (max 40)." ];
+            $this->last_errors = [ "Event name {$event_type} refused: it must start with a letter and contain only letters, digits and underscores (max 40)." ];
 
-        } elseif ( in_array( strtolower( $event_name ), self::RESERVED_EVENT_NAMES, true ) || str_starts_with( strtolower( $event_name ), 'owa_' ) ) {
+        } elseif ( in_array( strtolower( $event_type ), self::RESERVED_EVENT_NAMES, true ) || str_starts_with( strtolower( $event_type ), 'owa_' ) ) {
 
-            $this->last_errors = [ "Event name {$event_name} refused: OWA reserves it." ];
+            $this->last_errors = [ "Event name {$event_type} refused: OWA reserves it." ];
         }
 
         if ( $this->last_errors ) {
@@ -759,7 +768,7 @@ class TrackerClient extends OwaClient {
             return false;
         }
 
-        return $this->raiseEvent( $event_name, $properties );
+        return $this->raiseEvent( $event_type, $properties );
     }
 
     /**
@@ -1389,9 +1398,9 @@ class TrackerClient extends OwaClient {
     /**
      * @deprecated Use setContentGroup().
      */
-    public function setPageType( string $value ): void {
+    public function setPageType( string $type ): void {
 
-        $this->setContentGroup( $value );
+        $this->setContentGroup( $type );
     }
 
     /**

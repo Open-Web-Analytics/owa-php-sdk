@@ -239,7 +239,7 @@ Tracking code written for SDK 1.x keeps working: every 1.x tracker method is sti
   | `setPageType( $type )` | the content group | `setContentGroup()` |
   | `setUserName( $name )`, `setUserEmail( $email )` | the user properties `user_name` and `user_email`. The user name is no longer kept in the visitor cookie | `setUserProperty()` |
   | `getCustomVar()`, `deleteCustomVar()` | nothing; `getCustomVar()` returns `''` | |
-| `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
+  | `setCampaign*Key()`, `addOrganicSearchEngine()` | nothing: campaign parameters are set on the Property in OWA | |
 
 - `addTransaction()`'s billing city, state and country are accepted and not sent. Line items are sent as `item_id`, `item_name`, `item_category`, `price` and `quantity`; one with neither a sku nor a product name is dropped, and `addTransactionLineItem()` returns `false` for it.
 - **A delayed transaction needs the visitor id** as well as the session id: `addTransaction()` takes `$visitor_id` after `$session_id`, or use `trackPurchase()` with both; see [Purchases sent later](#purchases-sent-later). SDK 1.x sent only `original_session_id`, which OWA 2.0 drops.
@@ -256,6 +256,13 @@ composer install
 composer test
 composer phpstan
 ```
+
+Two more suites check the SDK against OWA Server. CI runs both against OWA's newest 2.x release and master, on every pull request, weekly, and when OWA is released:
+
+| Suite | Needs |
+|---|---|
+| `composer test:contract` | `OWA_SOURCE_DIR`: an OWA Server checkout. Checks the tracker's methods against the JS tracker's commands, and what it sends against OWA's beacon contract and tracking properties |
+| `composer test:integration` | a running scratch install: `OWA_LIVE_URL`, `OWA_LIVE_SITE_ID`, `OWA_LIVE_APP_PASSWORD` and `OWA_LIVE_DB_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `_NAME`. Group `tracking` sends events and reads them back from the database; group `rest` calls every REST route, after `php cli.php cmd=cube-rebuild` has built the cube its report query reads. It adds and deletes a user |
 
 ## Related OWA Products
 
